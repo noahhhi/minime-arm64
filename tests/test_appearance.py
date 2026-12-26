@@ -2,6 +2,7 @@
 import configparser
 import importlib.util
 import io
+import math
 import runpy
 import unittest
 from pathlib import Path
@@ -16,7 +17,7 @@ class AppearanceTest(unittest.TestCase):
         for name, colors in UI['COLORS'].items():
             with self.subTest(name=name):
                 cfg = configparser.ConfigParser()
-                cfg.read_string("[General]\n" + UI["theme"](name, 5))
+                cfg.read_string("[General]\n" + UI["theme"](name, UI["concentric"](5, 10)))
                 self.assertEqual(cfg["General"]["SupportedScale"], "2")
                 for panel in ("InputPanel", "Menu"):
                     self.assertEqual(cfg[panel]["HighlightCandidateColor"], colors[5])
@@ -27,7 +28,7 @@ class AppearanceTest(unittest.TestCase):
                                  + cfg[panel + "/TextMargin"].getint(edge)
                                  - cfg[panel + "/Highlight/Margin"].getint(edge)
                                  - UI["SHADOW"])
-                        self.assertEqual(inset * 1.75, 7)
+                        self.assertEqual(inset, 5)
                     self.assertEqual(cfg[panel + "/Highlight/Margin"].getint('Top'), 1)
 
     def test_font_changes_preserve_user_options(self):
@@ -47,31 +48,79 @@ class AppearanceTest(unittest.TestCase):
     def test_breeze_square_corners(self):
         with TemporaryDirectory() as home:
             (Path(home) / "breezerc").write_text("[Common]\nRoundedCorners=false\n")
-            with patch.dict(UI['radius'].__globals__, CONFIG=Path(home)):
-                self.assertEqual(UI["radius"](), 0)
+            with patch.dict(UI['system_corners'].__globals__, CONFIG=Path(home)):
+                self.assertEqual(UI["system_corners"]()[:2], (0, 0))
 
-    @unittest.skipUnless(importlib.util.find_spec('cairo'), "requires pycairo")
-    def test_panel_and_selection_corner_masks(self):
+    def test_system_radii_and_fallback(self):
+        corners = UI["concentric"]
+        self.assertEqual(corners(5, 10), (10, 5, 5))
+        self.assertEqual(corners(5, spacing=4), (9, 5, 4))
+        self.assertEqual(corners(4.5, 8.5), (8.5, 4.5, 4))
+        self.assertEqual(corners(0, 10), (0, 0, 4))
+        for invalid in (math.nan, -1, math.inf, 55):
+            with self.assertRaises(ValueError):
+                corners(invalid)
+
+    @unittest.skipUnless(importlib.util.find_spec("cairo"), "requires pycairo")
+    def test_different_menu_height_and_idempotent_refresh(self):
         import cairo
-        for name, palette in UI['COLORS'].items():
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            state, themes = root / "state", root / "themes"
+            with patch.dict(UI["refresh"].__globals__, APPEARANCE=state, THEMES=themes,
+                            font_height=lambda _, key="Font": 24 if key == "Font" else 30):
+                corners = UI["concentric"](5, 10)
+                self.assertTrue(UI["refresh"](corners, ""))
+                self.assertFalse(UI["refresh"](corners, ""))
+                self.assertEqual(UI["cached_radius"](), 5)
+                self.assertEqual(UI["cached_radius"]("panel-radius"), 10)
+                for name in UI["COLORS"]:
+                    path = themes / (UI["PREFIX"] + name)
+                    cfg = configparser.ConfigParser()
+                    cfg.read_string("[General]\n" + (path / "theme.conf").read_text())
+                    for group, height in (("InputPanel", 26), ("Menu", 32)):
+                        png = cfg[group + "/Highlight"]["Image"]
+                        for suffix, scale in (("", 1), ("@2x", 2)):
+                            image = path / png.replace(".png", suffix + ".png")
+                            self.assertEqual(cairo.ImageSurface.create_from_png(str(image)).get_height(),
+                                             height * scale)
+
+    @unittest.skipUnless(importlib.util.find_spec("cairo"), "requires pycairo")
+    def test_concentric_corner_masks(self):
+        import cairo
+        for small, large in ((0, 0), (5, 10), (4.5, 8.5), (7, 12)):
+            corners = UI["concentric"](small, large)
+            pad, x, y = UI["geometry"](corners)
+            outer_slice = UI["panel_slice"](corners)
+            self.assertGreater(outer_slice, UI["SHADOW"] + large)
+            self.assertGreaterEqual(x, small)
+            self.assertEqual(y, 1)
             for scale in (1, 2):
-                for radius in (0, 5, 7):
-                    with self.subTest(name=name, scale=scale, radius=radius):
-                        def corner(kind):
-                            data = UI["paint"](kind, scale, radius, palette, 24)
-                            image = cairo.ImageSurface.create_from_png(io.BytesIO(data))
-                            if kind == 'selected':
-                                self.assertEqual(image.get_height(), 26 * scale)
-                            offset = UI['SHADOW'] * scale if kind == 'panel' else 0
-                            return [int.from_bytes(image.get_data()[i:i+4], 'little') >> 24 >= 128
-                                    for y in range(offset, offset + 8 * scale)
-                                    for x in range(offset, offset + 8 * scale)
-                                    for i in [y * image.get_stride() + x * 4]]
-                        a, b = corner("panel"), corner("selected")
-                        self.assertEqual(a[0], radius == 0)
-                        self.assertEqual(b[0], radius == 0)
-                        # The outside stroke is composited over a soft shadow.
-                        self.assertLessEqual(sum(x != y for x, y in zip(a, b)), 2 * scale)
+                for name, palette in UI["COLORS"].items():
+                    with self.subTest(name=name, scale=scale, radius=small):
+                        centre = (UI["SHADOW"] + large) * scale
+                        for kind, inset, radius in (("panel", 0, large),
+                                                    ("selected", pad + 2, small)):
+                            png = UI["paint"](kind, scale, corners, palette, 24)
+                            im = cairo.ImageSurface.create_from_png(io.BytesIO(png))
+                            if kind == "selected":
+                                self.assertEqual(im.get_height(), 26 * scale)
+                            else:
+                                self.assertGreater(im.get_width(), 2 * outer_slice * scale)
+                            # Both arcs must lie on circles with the same centre.
+                            # Ignore subpixel coverage and the translucent shadow.
+                            data = im.get_data()
+                            for yy in range(math.ceil(centre - inset * scale) + 1):
+                                for xx in range(math.ceil(centre - inset * scale) + 1):
+                                    offset = yy * im.get_stride() + xx * 4
+                                    alpha = int.from_bytes(data[offset:offset + 4], "little") >> 24
+                                    d = centre - inset * scale - .5
+                                    delta = math.hypot(max(0, d - xx), max(0, d - yy)) - radius * scale
+                                    if abs(delta) > .55:
+                                        self.assertEqual(alpha >= 128, delta < 0)
+                            if radius == 0:
+                                a = UI["SHADOW"] * scale if kind == "panel" else 0
+                                self.assertGreaterEqual(data[a * im.get_stride() + a * 4 + 3], 128)
 
 
 if __name__ == "__main__":

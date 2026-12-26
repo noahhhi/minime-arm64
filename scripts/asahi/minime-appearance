@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from typing import NamedTuple
 
 CONFIG = Path(os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config")
 DATA = Path(os.getenv("XDG_DATA_HOME") or Path.home() / ".local/share")
@@ -20,7 +21,7 @@ CLASSIC = CONFIG / "fcitx5/conf/classicui.conf"
 THEMES = DATA / "fcitx5/themes"
 PREFIX = "minime-rose-pine-"
 SHADOW = 4
-INSET = 4  # At 175%, both the shadow and the row inset occupy exactly 7 physical pixels.
+FALLBACK_INSET = 4
 DEFAULT_FONT = 12
 # Surface, border, text, secondary, selected, selected text, shadow.
 COLORS = {
@@ -29,31 +30,60 @@ COLORS = {
 }
 
 
-def radius():
-    # Breeze allows square decoration corners even if Kirigami reports a radius.
+class Corners(NamedTuple):
+    panel: float
+    selection: float
+    inset: int
+
+
+def concentric(small, large=None, spacing=FALLBACK_INSET):
+    """Fcitx margins are integral. Keep both arc centres at the same point."""
+    if not math.isfinite(small) or not 0 <= small <= 32:
+        raise ValueError("Invalid Kirigami corner radius")
+    if not small:
+        return Corners(0, 0, FALLBACK_INSET)
+    gap = large - small if large is not None else 0
+    if not 2 <= gap <= 8:
+        gap = spacing if 2 <= spacing <= 8 else FALLBACK_INSET
+    inset = round(gap)
+    return Corners(small + inset, small, inset)
+
+
+def system_corners():
     cfg = configparser.ConfigParser(interpolation=None, strict=False)
     cfg.read(CONFIG / "breezerc")
     if not cfg.getboolean("Common", "RoundedCorners", fallback=True):
-        return 0
+        return concentric(0)
     from PySide6.QtCore import QUrl
     from PySide6.QtQml import QQmlComponent, QQmlEngine
     from PySide6.QtWidgets import QApplication
 
-    if not os.environ.get("WAYLAND_DISPLAY") and not os.environ.get("DISPLAY"):
-        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     app = QApplication.instance() or QApplication([])
     engine = QQmlEngine()
     component = QQmlComponent(engine)
+    # Breeze exposes separate control and surface radii. The private module
+    # is optional, so keep a Kirigami-only path for other Plasma versions.
     component.setData(b"""import QtQuick
-import org.kde.kirigami as Kirigami
-QtObject { property real value: Kirigami.Units.cornerRadius }""", QUrl())
+import org.kde.breeze.impl as Breeze
+QtObject {
+    readonly property real small: Breeze.Units.smallRadius
+    readonly property real large: Breeze.Units.largeRadius
+}""", QUrl())
+    if component.isReady():
+        obj = component.create()
+        if obj:
+            return concentric(float(obj.property("small")), float(obj.property("large")))
+    component.setData(b"""import QtQuick
+import org.kde.kirigami as K
+QtObject {
+    readonly property real small: K.Units.cornerRadius
+    readonly property real spacing: K.Units.smallSpacing
+}""", QUrl())
     obj = component.create()
     if not obj:
         raise RuntimeError(component.errorString())
-    value = float(obj.property("value"))
-    if not math.isfinite(value) or not 0 <= value <= 32:
-        raise ValueError("Invalid Kirigami corner radius")
-    return value
+    return concentric(float(obj.property("small")), spacing=float(obj.property("spacing")))
 
 
 def write(path, contents):
@@ -68,7 +98,7 @@ def write(path, contents):
     return True
 
 
-def font_height(text):
+def font_height(text, key="Font"):
     # A small vertical highlight margin also slices the Fcitx nine-patch. Match
     # the middle band to Pango's line height so its corners aren't elongated.
     import gi
@@ -76,32 +106,43 @@ def font_height(text):
     gi.require_version("PangoCairo", "1.0")
     from gi.repository import Pango, PangoCairo
     font = f"Noto Sans CJK SC {DEFAULT_FONT}"
-    match = re.search(r"^Font[ \t]*=[ \t]*(.+)$", text, re.M)
+    match = re.search(rf"^{key}[ \t]*=[ \t]*(.+)$", text, re.M)
     if match:
         font = match[1].strip().strip('"')
     context = PangoCairo.FontMap.new().create_context()
     PangoCairo.context_set_resolution(context, 96)
+    description = Pango.FontDescription.from_string(font)
+    context.set_font_description(description)
+    if key == "Font":
+        # InputWindow uses PANGO_PIXELS(ascent + descent), not a sample string.
+        metrics = context.get_metrics(description, context.get_language())
+        return min(256, max(1, (metrics.get_ascent() + metrics.get_descent() + 512) // 1024))
     layout = Pango.Layout.new(context)
-    layout.set_font_description(Pango.FontDescription.from_string(font))
     layout.set_text("1 你好", -1)
     return min(256, max(1, layout.get_pixel_size().height))
 
 
-def geometry(r):
-    # The selection and the panel share Kirigami's radius. Fcitx offsets the
-    # selection by content padding + text margin - highlight margin.
-    pad = SHADOW + INSET - 2
-    return pad, max(5, math.ceil(r)), 1
+def geometry(corners):
+    # The same highlight margin controls both the nine-slice and hit area.
+    # Leave a two-pixel gap from each row edge, independent of font size.
+    pad = SHADOW + corners.inset - 2
+    return pad, max(5, math.ceil(corners.selection)), 1
 
 
-def paint(kind, scale, r, colors, height):
+def panel_slice(corners):
+    # Place seams beyond the outline, on whole device pixels at quarter scales.
+    return 4 * math.ceil((SHADOW + corners.panel + 1) / 4)
+
+
+def paint(kind, scale, corners, colors, height):
     """Draw original nine-slice backgrounds and fixed-size navigation glyphs."""
     import cairo
 
     surface, border, _, muted, primary, _, shade = colors
-    _, x, y = geometry(r)
+    _, x, y = geometry(corners)
+    r = corners.panel
     if kind == "panel":
-        size = max(32, 2 * math.ceil(r) + 16)
+        size = max(32, 2 * panel_slice(corners) + 4)
     elif kind == "selected":
         size = max(height + 2 * y, 2 * x + 2)
     else:
@@ -138,7 +179,7 @@ def paint(kind, scale, r, colors, height):
         ctx.set_line_width(1)
         ctx.stroke()
     elif kind == "selected":
-        box(0, r)
+        box(0, min(corners.selection, size / 2))
         color(primary)
         ctx.fill()
     else:
@@ -160,14 +201,14 @@ def paint(kind, scale, r, colors, height):
     return buffer.getvalue()
 
 
-def theme(name, r):
+def theme(name, corners):
     bg, border, text, muted, primary, selected, _ = COLORS[name]
     # Fcitx measures margins in logical pixels, including for the @2x atlas.
     def margins(section, x, y):
         return f"[{section}]\nLeft={x}\nRight={x}\nTop={y}\nBottom={y}\n"
 
-    corner = math.ceil(r) + SHADOW + 1
-    pad, x, y = geometry(r)
+    corner = panel_slice(corners)
+    pad, x, y = geometry(corners)
     content = f"""SupportedScale=2
 
 [Metadata]
@@ -223,7 +264,7 @@ BorderColor={border}
 
 {margins(group + "/Background/Margin", corner, corner)}
 [{group}/Highlight]
-Image=selected.png
+Image={"selected" if group == "InputPanel" else "menu-selected"}.png
 Color={primary}
 
 {margins(group + "/Highlight/Margin", x, y)}"""
@@ -259,25 +300,31 @@ def configure(text, install, points):
     return update_config(text, opts) if opts else text
 
 
-def cached_radius():
+def cached_radius(key="radius"):
     try:
-        value = float((APPEARANCE / "radius").read_text())
-        if 0 <= value <= 32:
+        value = float((APPEARANCE / key).read_text())
+        if 0 <= value <= 40:
             return value
     except (OSError, ValueError):
         pass
     return None
 
 
-def refresh(r, height):
+def refresh(corners, text):
     changed = False
+    height = font_height(text)
+    menu_height = font_height(text, "MenuFont")
     for name, colors in COLORS.items():
         dest = THEMES / (PREFIX + name)
-        for kind in ("panel", "selected", "prev", "next", "check"):
+        for kind in ("panel", "selected", "menu-selected", "prev", "next", "check"):
+            line = menu_height if kind == "menu-selected" else height
             for scale, suffix in ((1, ""), (2, "@2x")):
-                changed |= write(dest / f"{kind}{suffix}.png", paint(kind, scale, r, colors, height))
-        changed |= write(dest / "theme.conf", theme(name, r))
-    changed |= write(APPEARANCE / "radius", f"{r:g}\n")
+                png = paint(kind.removeprefix("menu-"), scale, corners, colors, line)
+                changed |= write(dest / f"{kind}{suffix}.png", png)
+        changed |= write(dest / "theme.conf", theme(name, corners))
+    # The settings app uses the control radius, not the enclosing surface.
+    changed |= write(APPEARANCE / "radius", f"{corners.selection:g}\n")
+    changed |= write(APPEARANCE / "panel-radius", f"{corners.panel:g}\n")
     return changed
 
 
@@ -289,9 +336,11 @@ def status():
     pad = cfg["InputPanel/ContentMargin"]
     space = cfg["InputPanel/TextMargin"]
     mark = cfg["InputPanel/Highlight/Margin"]
+    current = system_corners()
     print(json.dumps({
-        "kdeRadius": radius(),
-        "popupRadius": cached_radius(),
+        "kdeRadius": current.selection,
+        "kdePanelRadius": current.panel,
+        "popupRadius": cached_radius("panel-radius"),
         "selectionRadius": cached_radius(),
         "font": values.get("Font"),
         "selectionHeight": font_height(text) + int(mark["Top"]) + int(mark["Bottom"]),
@@ -318,8 +367,7 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX)
         original = CLASSIC.read_text() if CLASSIC.exists() else ""
         text = configure(original, args.install, args.font_size)
-        r = cached_radius() if not args.install and args.font_size is not None else None
-        changed = refresh(radius() if r is None else r, font_height(text))
+        changed = refresh(system_corners(), text)
         if text != original:
             changed |= write(CLASSIC, text)
         if (changed or args.install or args.font_size) and shutil.which("busctl"):

@@ -115,8 +115,8 @@ systemctl --user enable --now minime-appearance.service minime-appearance.path
 「MinIME 设置 → 输入 → 候选窗字号」可以选择 10–18 磅，同时影响候选词、状态提示和候选词右键菜单。也可以执行 `minime-appearance --font-size 12`。桌面缩放继续由 Wayland 管理。175% 下不需要再强制 168 DPI。
 
 - 浅色使用 Dawn，深色使用 Moon。候选面板与设置程序各自监听桌面门户，系统切换主题时自动更新。
-- 外框和高亮选区共用 `Kirigami.Units.cornerRadius`。关闭 Breeze 圆角后，两者都用直角。KWin 继续绘制原生窗口装饰。
-- 高亮块与外框间隔 4 个逻辑像素，在 175% 下是 7 个物理像素。高亮图案按当前 Pango 行高绘制，字号变化后会重新生成。
+- 候选窗和右键菜单通过 KDE 的 QML 接口读取 Breeze 的 `Units.largeRadius` 和 `Units.smallRadius`，分别用于外框和选区。若当前桌面没有 Breeze 的实现模块，改用 Kirigami 的 `cornerRadius` 和 `smallSpacing`。关闭 Breeze 圆角后两者都用直角。
+- 两条圆弧共用圆心，选区距外框的距离取两者的半径差。默认大、小半径为 10 和 5 个逻辑像素，留白含 1 像素描边。Fcitx 在 175% 缩放时按屏幕像素对齐切片。候选窗与菜单的高亮图案分别按各自的 Pango 行高绘制，避免选区变高。
 - `minime-appearance --status` 可查看字号、圆角、留白和主题。系统样式与字号的变更由用户级 systemd 路径单元监控。
 - 若要停用同步，运行 `systemctl --user disable --now minime-appearance.path minime-appearance.service`，再在 fcitx5 经典界面中切回原有主题和字体。
 
