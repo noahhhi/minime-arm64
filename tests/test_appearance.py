@@ -4,6 +4,7 @@ import importlib.util
 import io
 import math
 import runpy
+import subprocess
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -80,6 +81,14 @@ class AppearanceTest(unittest.TestCase):
             (Path(home) / "breezerc").write_text("[Common]\nRoundedCorners=false\n")
             with patch.dict(UI['system_corners'].__globals__, CONFIG=Path(home)):
                 self.assertEqual(UI["system_corners"]()[:2], (0, 0))
+
+    def test_qml_runner_without_pyside(self):
+        with patch("shutil.which", return_value="/usr/bin/qml-qt6"), patch("subprocess.run") as run:
+            run.side_effect = [subprocess.CompletedProcess([], 1, "", "Breeze unavailable"),
+                               subprocess.CompletedProcess([], 0, "", "MINIME_METRICS 5 9\n")]
+            self.assertEqual(UI["command_corners"](), (9, 5, 4))
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(run.call_args.kwargs["env"]["QT_QPA_PLATFORM"], "offscreen")
 
     def test_system_radii_and_fallback(self):
         corners = UI["concentric"]

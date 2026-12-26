@@ -112,6 +112,8 @@ systemctl --user daemon-reload
 systemctl --user enable --now minime-appearance.service minime-appearance.path
 ```
 
+桌面如果已经提供 Qt 6 的 `qml-qt6` 或 `qml6`，可以省去 PySide6。外观脚本会在离屏环境读取同一组 KDE 尺寸。
+
 「MinIME 设置 → 输入 → 候选窗字号」可以选择 10–18 磅，同时影响候选词、状态提示和候选词右键菜单。也可以执行 `minime-appearance --font-size 12`。桌面缩放继续由 Wayland 管理。175% 下不需要再强制 168 DPI。
 
 - 浅色使用 Dawn，深色使用 Moon。候选面板与设置程序各自监听桌面门户，系统切换主题时自动更新。

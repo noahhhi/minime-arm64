@@ -54,41 +54,66 @@ def concentric(small, large=None, spacing=FALLBACK_INSET):
     return Corners(small + inset, small, inset)
 
 
+# Both loaders evaluate these same bindings. Some ARM desktops ship the
+# Qt 6 QML runner and KDE modules but no PySide6 for their system Python.
+METRICS = (
+    ("org.kde.breeze.impl", "K.Units.smallRadius", "K.Units.largeRadius"),
+    ("org.kde.kirigami", "K.Units.cornerRadius", "small + K.Units.smallSpacing"),
+)
+
+
+def metrics_qml(module, small, large, on_ready=""):
+    return f"""import QtQuick
+import {module} as K
+QtObject {{
+    readonly property real small: {small}
+    readonly property real large: {large}
+    {on_ready}
+}}"""
+
+
+def command_corners():
+    runner = shutil.which("qml-qt6") or shutil.which("qml6")
+    if not runner:
+        raise RuntimeError("Reading KDE radii requires PySide6 or the Qt 6 QML runner")
+    env = dict(os.environ, QT_QPA_PLATFORM="offscreen", QT_FORCE_STDERR_LOGGING="1",
+               QT_MESSAGE_PATTERN="%{message}", QT_LOGGING_RULES="qml.warning=true")
+    report = 'Component.onCompleted: { console.warn("MINIME_METRICS", small, large); Qt.quit() }'
+    with tempfile.TemporaryDirectory(prefix="minime-") as tmp:
+        source = Path(tmp) / "Metrics.qml"
+        for binding in METRICS:
+            source.write_text(metrics_qml(*binding, on_ready=report))
+            result = subprocess.run([runner, "-a", "widget", str(source)], env=env,
+                                    timeout=5, capture_output=True, text=True)
+            match = re.search(r"^MINIME_METRICS ([0-9.]+) ([0-9.]+)$", result.stderr, re.M)
+            if result.returncode == 0 and match:
+                return concentric(float(match[1]), float(match[2]))
+    raise RuntimeError("Cannot read Breeze or Kirigami units through Qt 6")
+
+
 def system_corners():
     cfg = configparser.ConfigParser(interpolation=None, strict=False)
     cfg.read(CONFIG / "breezerc")
     if not cfg.getboolean("Common", "RoundedCorners", fallback=True):
         return concentric(0)
-    from PySide6.QtCore import QUrl
-    from PySide6.QtQml import QQmlComponent, QQmlEngine
-    from PySide6.QtWidgets import QApplication
+    try:
+        from PySide6.QtCore import QUrl
+        from PySide6.QtQml import QQmlComponent, QQmlEngine
+        from PySide6.QtWidgets import QApplication
+    except ImportError:
+        return command_corners()
 
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     app = QApplication.instance() or QApplication([])
     engine = QQmlEngine()
     component = QQmlComponent(engine)
-    # Breeze exposes separate control and surface radii. The private module
-    # is optional, so keep a Kirigami-only path for other Plasma versions.
-    component.setData(b"""import QtQuick
-import org.kde.breeze.impl as Breeze
-QtObject {
-    readonly property real small: Breeze.Units.smallRadius
-    readonly property real large: Breeze.Units.largeRadius
-}""", QUrl())
-    if component.isReady():
-        obj = component.create()
-        if obj:
-            return concentric(float(obj.property("small")), float(obj.property("large")))
-    component.setData(b"""import QtQuick
-import org.kde.kirigami as K
-QtObject {
-    readonly property real small: K.Units.cornerRadius
-    readonly property real spacing: K.Units.smallSpacing
-}""", QUrl())
-    obj = component.create()
-    if not obj:
-        raise RuntimeError(component.errorString())
-    return concentric(float(obj.property("small")), spacing=float(obj.property("spacing")))
+    for binding in METRICS:
+        component.setData(metrics_qml(*binding).encode(), QUrl())
+        if component.isReady():
+            obj = component.create()
+            if obj:
+                return concentric(float(obj.property("small")), float(obj.property("large")))
+    raise RuntimeError(component.errorString() or "Cannot read KDE units")
 
 
 def write(path, contents):
