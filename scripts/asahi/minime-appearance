@@ -217,7 +217,10 @@ def theme(name, corners):
 
     corner = panel_slice(corners)
     pad, x, y = geometry(corners)
-    content = f"""SupportedScale=2
+    # Fcitx reads optional values from their [Option]/Value section. The
+    # legacy bare key makes GTK's GKeyFile reject the entire theme.
+    content = f"""[SupportedScale]
+Value=2
 
 [Metadata]
 Name=MinIME · Rosé Pine {name.title()}
@@ -345,7 +348,9 @@ def status():
     text = CLASSIC.read_text() if CLASSIC.is_file() else ""
     values = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
     cfg = configparser.ConfigParser(interpolation=None)
-    cfg.read_string("[General]\n" + (THEMES / (PREFIX + "dawn") / "theme.conf").read_text())
+    # Allow --status to inspect an earlier theme before the first refresh.
+    raw = (THEMES / (PREFIX + "dawn") / "theme.conf").read_text()
+    cfg.read_string(("[General]\n" if raw.startswith("SupportedScale=") else "") + raw)
     pad = cfg["InputPanel/ContentMargin"]
     space = cfg["InputPanel/TextMargin"]
     edges = ("Left", "Top", "Right", "Bottom")
@@ -385,6 +390,11 @@ def main():
         changed = refresh(system_corners(), text)
         if text != original:
             changed |= write(CLASSIC, text)
+        elif changed and re.search(r'^Theme\s*=\s*"?minime-rose-pine-', text, re.M):
+            # GTK clients that fell back to the default theme only monitor
+            # classicui.conf. Signal a content change without rewriting it.
+            # A second pass by the path unit sees no changed assets.
+            subprocess.run(["touch", "-cm", "--", CLASSIC], check=True)
         if (changed or args.install or args.font_size) and shutil.which("busctl"):
             # Activation at the next login also works if Fcitx hasn't started yet.
             call = ["busctl", "--user", "--timeout=3s", "--auto-start=no", "call",

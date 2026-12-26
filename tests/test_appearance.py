@@ -17,8 +17,8 @@ class AppearanceTest(unittest.TestCase):
         for name, colors in UI['COLORS'].items():
             with self.subTest(name=name):
                 cfg = configparser.ConfigParser()
-                cfg.read_string("[General]\n" + UI["theme"](name, UI["concentric"](5, 10)))
-                self.assertEqual(cfg["General"]["SupportedScale"], "2")
+                cfg.read_string(UI["theme"](name, UI["concentric"](5, 10)))
+                self.assertEqual(cfg["SupportedScale"]["Value"], "2")
                 for panel in ("InputPanel", "Menu"):
                     self.assertEqual(cfg[panel]["HighlightCandidateColor"], colors[5])
                     self.assertEqual(cfg[panel + "/Background"]["Color"], colors[0])
@@ -33,9 +33,22 @@ class AppearanceTest(unittest.TestCase):
                                  - visible - UI["SHADOW"])
                         self.assertEqual(inset, 5)
 
+    @unittest.skipUnless(importlib.util.find_spec("gi"), "requires PyGObject")
+    def test_gtk_client_side_theme(self):
+        from gi.repository import GLib
+        for name, colors in UI["COLORS"].items():
+            with self.subTest(name=name):
+                raw = UI["theme"](name, UI["concentric"](5, 10))
+                keyfile = GLib.KeyFile()
+                keyfile.load_from_data(raw, len(raw.encode()), GLib.KeyFileFlags.NONE)
+                self.assertEqual(keyfile.get_integer("SupportedScale", "Value"), 2)
+                self.assertEqual(keyfile.get_string("InputPanel/Background", "Image"), "panel.png")
+                self.assertEqual(keyfile.get_string("InputPanel/Highlight", "Color"), colors[4])
+                self.assertEqual(keyfile.get_integer("InputPanel/Highlight/HighlightClickMargin", "Top"), 2)
+
     def test_fractional_highlight_slices(self):
         cfg = configparser.ConfigParser()
-        cfg.read_string("[General]\n" + UI["theme"]("dawn", UI["concentric"](5, 10)))
+        cfg.read_string(UI["theme"]("dawn", UI["concentric"](5, 10)))
         margin = cfg["InputPanel/Highlight/Margin"]
         # Fcitx paintTile floors outer edges and ceils inner edges on
         # the leading side. Exercise all phases of the 7/4 pixel grid.
@@ -94,7 +107,7 @@ class AppearanceTest(unittest.TestCase):
                 for name in UI["COLORS"]:
                     path = themes / (UI["PREFIX"] + name)
                     cfg = configparser.ConfigParser()
-                    cfg.read_string("[General]\n" + (path / "theme.conf").read_text())
+                    cfg.read_string((path / "theme.conf").read_text())
                     for group, height in (("InputPanel", 30), ("Menu", 32)):
                         png = cfg[group + "/Highlight"]["Image"]
                         for suffix, scale in (("", 1), ("@2x", 2)):
