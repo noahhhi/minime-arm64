@@ -1,0 +1,12 @@
+[Unit]
+Description=Sync MinIME popup corners with KDE
+After=graphical-session-pre.target
+PartOf=graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/minime-appearance
+UMask=0077
+
+[Install]
+WantedBy=graphical-session.target

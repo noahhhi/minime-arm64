@@ -82,3 +82,4 @@ install-asahi-host:
 
 test-asahi:
 	python3 -B -W error tests/test_asahi.py -v
+	python3 -B -W error tests/test_appearance.py -v

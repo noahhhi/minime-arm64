@@ -1,0 +1,13 @@
+[Unit]
+Description=Watch KDE style and Breeze corner settings for MinIME
+PartOf=graphical-session.target
+
+[Path]
+PathChanged=%E/kdeglobals
+PathChanged=%E/breezerc
+PathChanged=%E/plasmarc
+PathChanged=%E/kwinrc
+PathChanged=%E/fcitx5/conf/classicui.conf
+
+[Install]
+WantedBy=graphical-session.target

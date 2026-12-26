@@ -82,6 +82,10 @@ place 755 "$plugin" "$addons/libminime.so"
 place 755 "$settings" "$bin/minime-settings"
 place 755 "$netd" "$bin/minime-netd"
 place 755 scripts/minime-fetch "$bin/minime-fetch"
+place 755 scripts/asahi/minime-appearance "$bin/minime-appearance"
+for unit in minime-appearance.service minime-appearance.path; do
+    place 644 "scripts/asahi/$unit" "$config/systemd/user/$unit"
+done
 place 644 fcitx5-minime/minime-addon.conf "$data/fcitx5/addon/minime.conf"
 place 644 fcitx5-minime/minime-inputmethod.conf "$data/fcitx5/inputmethod/minime.conf"
 place 644 "$stage/minime-netd.service" "$config/systemd/user/minime-netd.service"

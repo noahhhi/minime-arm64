@@ -101,6 +101,25 @@ minime-settings --show-code
 
 设置程序按屏幕的逻辑工作区选择窗口尺寸。小窗口会收窄侧栏并允许滚动。候选框由 fcitx5 绘制，在「经典用户界面」中启用分数缩放，保持 Wayland DPI 自动检测。避免把桌面的缩放倍数再次乘到字体大小上。
 
+## 候选窗和菜单
+
+在 Fedora KDE 上运行过 `make install-asahi-host` 后，可以单独启用 Rosé Pine 弹窗。该操作会设置当前用户的 fcitx5 经典界面主题，对使用它的其他输入法也生效。切换前可备份已有的 `~/.config/fcitx5/conf/classicui.conf`。
+
+```bash
+sudo dnf install python3-pyside6 kf6-kirigami python3-cairo python3-gobject-base pango
+systemctl --user daemon-reload
+~/.local/bin/minime-appearance --install --font-size 12
+systemctl --user enable --now minime-appearance.service minime-appearance.path
+```
+
+「MinIME 设置 → 输入 → 候选窗字号」可以选择 10–18 磅，同时影响候选词、状态提示和候选词右键菜单。也可以执行 `minime-appearance --font-size 12`。桌面缩放继续由 Wayland 管理。175% 下不需要再强制 168 DPI。
+
+- 浅色使用 Dawn，深色使用 Moon。候选面板与设置程序各自监听桌面门户，系统切换主题时自动更新。
+- 外框和高亮选区共用 `Kirigami.Units.cornerRadius`。关闭 Breeze 圆角后，两者都用直角。KWin 继续绘制原生窗口装饰。
+- 高亮块与外框间隔 4 个逻辑像素，在 175% 下是 7 个物理像素。高亮图案按当前 Pango 行高绘制，字号变化后会重新生成。
+- `minime-appearance --status` 可查看字号、圆角、留白和主题。系统样式与字号的变更由用户级 systemd 路径单元监控。
+- 若要停用同步，运行 `systemctl --user disable --now minime-appearance.path minime-appearance.service`，再在 fcitx5 经典界面中切回原有主题和字体。
+
 ## 验证和排错
 
 用以下命令检查实际生效的单元、启动日志和打字通道。等日志显示引擎开始监听后再测试。

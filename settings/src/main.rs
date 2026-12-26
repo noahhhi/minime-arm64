@@ -1,12 +1,11 @@
 //! minime-settings —— MinIME 设置界面（GPUI）。
 //!
-//! 版式参照微信输入法 macOS/Windows 设置面板：左侧渐变侧栏 + 绿色选中项，
-//! 右侧浅灰底上的白色圆角卡片、分隔线行、绿色开关。图标用 Lucide（ISC），
-//! 不使用腾讯的图标和商标。
+//! 设置、配对和欢迎引导采用随系统切换的 Rosé Pine Dawn / Moon 配色。图标用 Lucide（ISC）。
 //!
 //! 配置写 ~/.config/fcitx5/conf/minime.conf（与 fcitx5 面板同一份），
 //! 跨设备功能通过 minime-netd 的控制 socket。
 
+mod appearance;
 mod conf;
 mod diag;
 mod dicts;
@@ -27,11 +26,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use serde_json::Value;
 
-// ------------------------------------------------------------------ 配色
-
-const GREEN: u32 = 0x07C160;
-const TEXT: u32 = 0x1A1A1A;
-const TEXT2: u32 = 0x8A8F99;
+use appearance::Palette;
 
 /// 选一个本机真实存在的中文字体族。
 ///
@@ -58,9 +53,6 @@ fn pick_ui_font(cx: &App) -> SharedString {
     }
     SharedString::from("sans-serif")
 }
-const DIVIDER: u32 = 0xEEEFF1;
-const PAGE_BG: u32 = 0xF5F6F8;
-const RED: u32 = 0xE5484D;
 
 // ------------------------------------------------------------------ 资源
 
@@ -161,6 +153,9 @@ const FUZZY: [(&str, &str); 14] = [
 ];
 
 struct Settings {
+    ui: Palette,
+    candidate_font: Option<u8>,
+    font_pending: bool,
     page: Page,
     /// 本机真实存在的中文字体族（见 pick_ui_font）
     ui_font: SharedString,
@@ -226,6 +221,12 @@ const SERVICES: [(&str, &str, &str); 3] = [
 
 impl Settings {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let ui = Palette::for_window(window, cx);
+        cx.observe_window_appearance(window, |this, window, cx| {
+            this.ui = Palette::for_window(window, cx);
+            cx.notify();
+        })
+        .detach();
         let ini = conf::Ini::load();
         let ui_font = pick_ui_font(cx);
         let name = ini.get("Network", "DeviceName").unwrap_or_else(|| "Linux".into());
@@ -278,6 +279,9 @@ impl Settings {
             otp.update(cx, |s, cx| s.focus(window, cx));
         }
         Settings {
+            ui,
+            candidate_font: appearance::candidate_font_size(),
+            font_pending: false,
             page: if enter || show { Page::Devices } else { page },
             ui_font,
             ini,
@@ -335,6 +339,7 @@ impl Settings {
 
     /// 定时：同步服务状态、收关联/命令事件。
     fn tick(&mut self, cx: &mut Context<Self>) {
+        self.ui.refresh_radius(cx);
         let mut dirty = false;
         let now = self.status.lock().unwrap().clone();
         if now != self.net {
@@ -593,6 +598,7 @@ impl Settings {
     }
 
     fn migrate_card(&self, cx: &mut Context<Self>) -> Div {
+        let ui = &self.ui;
         let cancel = |id: &'static str| {
             Button::new(id).label("取消").small().ghost().on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.cancel_migrate();
@@ -603,7 +609,8 @@ impl Settings {
             Migrate::Qr { modules, width, until } => {
                 let left = until.saturating_duration_since(Instant::now()).as_secs();
                 const M: f32 = 5.0;
-                let mut grid = div().flex().flex_col().p(px(M * 3.)).bg(rgb(0xFFFFFF)).rounded(px(8.));
+                // 二维码始终深色码点、白色底，避免跟随系统反色。
+                let mut grid = div().flex().flex_col().p(px(M * 3.)).bg(rgb(0xFFFFFF)).rounded(ui.radius);
                 for r in 0..*width {
                     let mut line = div().flex();
                     for c in 0..*width {
@@ -618,12 +625,12 @@ impl Settings {
                     .flex_col()
                     .gap(px(14.))
                     .items_center()
-                    .child(div().text_size(px(15.)).text_color(rgb(TEXT)).child("用手机扫描二维码"))
-                    .child(div().border_1().border_color(rgb(0xE5E5E5)).rounded(px(10.)).child(grid))
+                    .child(div().text_size(px(15.)).text_color(ui.text).child("用手机扫描二维码"))
+                    .child(div().border_1().border_color(ui.border).rounded(ui.radius).child(grid))
                     .child(
                         div()
                             .text_size(px(12.))
-                            .text_color(rgb(TEXT2))
+                            .text_color(ui.subtle)
                             .child("手机打开微信输入法 → 换机助手 → 扫一扫"),
                     )
                     .child(
@@ -631,7 +638,7 @@ impl Settings {
                             .flex()
                             .items_center()
                             .gap(px(12.))
-                            .child(div().text_size(px(12.)).text_color(rgb(TEXT2)).child(format!("{} 分 {:02} 秒后失效", left / 60, left % 60)))
+                            .child(div().text_size(px(12.)).text_color(ui.subtle).child(format!("{} 分 {:02} 秒后失效", left / 60, left % 60)))
                             .child(cancel("mig-cancel")),
                     )
                     .into_any_element()
@@ -641,29 +648,29 @@ impl Settings {
                 .flex()
                 .items_center()
                 .gap(px(12.))
-                .child(div().text_size(px(14.)).text_color(rgb(TEXT)).child(msg.clone()))
+                .child(div().text_size(px(14.)).text_color(ui.text).child(msg.clone()))
                 .child(cancel("mig-cancel2"))
                 .into_any_element(),
             Migrate::Idle | Migrate::Done(_) | Migrate::Failed(_) => {
                 let note = match &self.migrate {
-                    Migrate::Done(m) => Some((m.clone(), GREEN)),
-                    Migrate::Failed(m) => Some((m.clone(), RED)),
+                    Migrate::Done(m) => Some((m.clone(), ui.success)),
+                    Migrate::Failed(m) => Some((m.clone(), ui.error)),
                     _ => None,
                 };
                 div()
                     .flex()
                     .flex_col()
-                    .child(row(
+                    .child(self.row(
                         "从手机迁移",
                         Some("手机和本机互相同步个人词库，无需先关联。导入前自动备份本机词库，不改动手机的设置".into()),
                         Button::new("mig-start").label("生成二维码").outline().on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.start_migrate(cx))),
                         note.is_none(),
                     ))
-                    .when_some(note, |d, (m, c)| d.child(div().py(px(10.)).text_size(px(13.)).text_color(rgb(c)).child(m)))
+                    .when_some(note, |d, (m, c)| d.child(div().py(px(10.)).text_size(px(13.)).text_color(c).child(m)))
                     .into_any_element()
             }
         };
-        card().child(body)
+        self.card().child(body)
     }
 
     fn start_pair(&mut self, code: Option<String>, cx: &mut Context<Self>) {
@@ -695,90 +702,100 @@ impl Settings {
 /// 五笔词库（词库名, 版本名），顺序就是引擎挑选的优先级
 const WUBI_DICTS: [(&str, &str); 3] = [("swbd86.bin", "86 版"), ("swbd98.bin", "98 版"), ("swbdnc.bin", "新世纪")];
 
-fn card() -> Div {
-    div().w_full().bg(rgb(0xFFFFFF)).rounded(px(12.)).px(px(20.)).flex().flex_col()
-}
-
-fn section_title(t: &'static str) -> Div {
-    div().pt(px(8.)).pb(px(2.)).px(px(4.)).text_size(px(13.)).text_color(rgb(TEXT2)).child(t)
-}
-
-/// 一行：标题 + 说明（可选） + 右侧控件；`last` 的行不画分隔线。
-/// 离线语音服务的状态（说明文字, 颜色）
-fn asr_status() -> (String, u32) {
-    let rt = std::env::var("XDG_RUNTIME_DIR").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/tmp".into());
-    // 只看 socket 在不在（systemd 按需启动时由它持有）；不能去连，连一下就会把服务拉起来
-    let running = std::path::Path::new(&format!("{rt}/minime-asrd.sock")).exists();
-    let data = std::env::var("XDG_DATA_HOME")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/share"));
-    let model = std::fs::read_dir(data.join("minime/asr/model"))
-        .map(|r| r.flatten().any(|e| e.file_name().to_string_lossy().ends_with(".xnet")))
-        .unwrap_or(false);
-    match (running, model) {
-        (true, true) => ("按住 Alt 不放说话，松开上屏；短按和 Alt 组合键照常使用，Esc 取消。完全本地识别，不联网".into(), TEXT2),
-        (_, false) => ("语音模型还没有下载：到「模型」页下载（从腾讯官方下载约 100 MB）".into(), RED),
-        (false, true) => ("语音服务没有启用：systemctl --user enable --now minime-asrd.socket".into(), RED),
-    }
-}
-
-fn row(title: impl Into<SharedString>, desc: Option<SharedString>, right: impl IntoElement, last: bool) -> Div {
-    row_c(title, desc, TEXT2, right, last)
-}
-
-fn row_c(title: impl Into<SharedString>, desc: Option<SharedString>, desc_color: u32, right: impl IntoElement, last: bool) -> Div {
-    div()
-        .w_full()
-        .min_h(px(56.))
-        .py(px(10.))
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(16.))
-        .when(!last, |d| d.border_b_1().border_color(rgb(DIVIDER)))
-        // 文字一列可收缩、换行；右侧控件保持原大小，不会被长说明挤出卡片
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(div().text_size(px(15.)).text_color(rgb(TEXT)).child(title.into()))
-                .when_some(desc, |d, s| d.child(div().text_size(px(12.)).line_height(px(18.)).text_color(rgb(desc_color)).child(s))),
-        )
-        .child(div().flex_shrink_0().child(right))
-}
-
 impl Settings {
+    fn card(&self) -> Div {
+        let ui = &self.ui;
+        div().w_full().bg(ui.surface).rounded(ui.panel_radius).px(px(20.)).flex().flex_col()
+    }
+
+    fn section_title(&self, t: &'static str) -> Div {
+        let ui = &self.ui;
+        div().pt(px(8.)).pb(px(2.)).px(px(4.)).text_size(px(13.)).text_color(ui.subtle).child(t)
+    }
+
+    /// 离线语音服务的状态（说明文字, 颜色）
+    fn asr_status(&self) -> (String, Hsla) {
+        let ui = &self.ui;
+        let rt = std::env::var("XDG_RUNTIME_DIR").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/tmp".into());
+        // 只看 socket 在不在（systemd 按需启动时由它持有）；不能去连，连一下就会把服务拉起来
+        let running = std::path::Path::new(&format!("{rt}/minime-asrd.sock")).exists();
+        let data = std::env::var("XDG_DATA_HOME")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/share"));
+        let model = std::fs::read_dir(data.join("minime/asr/model"))
+            .map(|r| r.flatten().any(|e| e.file_name().to_string_lossy().ends_with(".xnet")))
+            .unwrap_or(false);
+        match (running, model) {
+            (true, true) => ("按住 Alt 不放说话，松开上屏；短按和 Alt 组合键照常使用，Esc 取消。完全本地识别，不联网".into(), ui.subtle),
+            (_, false) => ("语音模型还没有下载：到「模型」页下载（从腾讯官方下载约 100 MB）".into(), ui.error),
+            (false, true) => ("语音服务没有启用：systemctl --user enable --now minime-asrd.socket".into(), ui.error),
+        }
+    }
+
+    /// 一行：标题 + 说明（可选） + 右侧控件；`last` 的行不画分隔线。
+    fn row(&self, title: impl Into<SharedString>, desc: Option<SharedString>, right: impl IntoElement, last: bool) -> Div {
+        let ui = &self.ui;
+        self.row_c(title, desc, ui.subtle, right, last)
+    }
+
+    fn row_c(&self, title: impl Into<SharedString>, desc: Option<SharedString>, desc_color: Hsla, right: impl IntoElement, last: bool) -> Div {
+        let ui = &self.ui;
+        div()
+            .w_full()
+            .min_h(px(56.))
+            .py(px(10.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(16.))
+            .when(!last, |d| d.border_b_1().border_color(ui.border))
+            // 文字一列可收缩、换行；右侧控件保持原大小，不会被长说明挤出卡片
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(div().text_size(px(15.)).text_color(ui.text).child(title.into()))
+                    .when_some(desc, |d, s| d.child(div().text_size(px(12.)).line_height(px(18.)).text_color(desc_color).child(s))),
+            )
+            .child(div().flex_shrink_0().child(right))
+    }
+
     fn nav_item(&self, id: &'static str, page: Page, ico: &'static str, label: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
+        let ui = &self.ui;
         let selected = self.page == page;
         div()
             .id(id)
             .h(px(44.))
             .flex_shrink_0()
             .px(px(14.))
-            .rounded(px(10.))
+            .rounded(ui.radius)
             .flex()
             .items_center()
             .gap(px(12.))
             .cursor_pointer()
             .text_size(px(15.))
-            .when(selected, |d| d.bg(rgb(GREEN)).text_color(rgb(0xFFFFFF)))
-            .when(!selected, |d| d.text_color(rgb(0x333333)).hover(|s| s.bg(rgba(0xFFFFFF99))))
-            .child(icon(ico).size(px(18.)).text_color(if selected { rgb(0xFFFFFF) } else { rgb(0x333333) }))
+            .when(selected, |d| d.bg(ui.raised).text_color(ui.primary).font_weight(FontWeight::MEDIUM))
+            .when(!selected, |d| d.text_color(ui.text).hover(|s| s.bg(ui.hover)).active(|s| s.bg(ui.tint)))
+            .child(icon(ico).size(px(18.)).text_color(if selected { ui.primary } else { ui.text }))
             // 标签必须单行：字体缺失时 GPUI 的测量宽度会小于实际字形宽度，
             // 短标签会被折成一字一行（侧边栏竖排的 bug）。
             .child(div().flex_shrink_0().whitespace_nowrap().child(label))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.page = page;
+                if page == Page::Input && !this.font_pending {
+                    this.candidate_font = appearance::candidate_font_size();
+                }
                 cx.notify();
             }))
     }
 
-    fn sidebar(&self, width: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
+    fn sidebar(&self, width: Pixels, bottom_left: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
+        let ui = &self.ui;
         div()
             .id("sidebar")
             .w(width)
@@ -790,11 +807,8 @@ impl Settings {
             .gap(px(6.))
             .px(px(12.))
             .pt(px(22.))
-            .bg(linear_gradient(
-                160.,
-                linear_color_stop(rgb(0xD3F1EE), 0.),
-                linear_color_stop(rgb(0xE6EEFA), 1.),
-            ))
+            .rounded_bl(bottom_left)
+            .bg(ui.sidebar)
             .child(
                 div()
                     .flex()
@@ -807,18 +821,18 @@ impl Settings {
                         div()
                             .size(px(32.))
                             .rounded_full()
-                            .bg(linear_gradient(135., linear_color_stop(rgb(0x2DD889), 0.), linear_color_stop(rgb(0x07B05A), 1.)))
+                            .bg(ui.primary)
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(icon("icons/keyboard.svg").size(px(18.)).text_color(rgb(0xFFFFFF))),
+                            .child(icon("icons/keyboard.svg").size(px(18.)).text_color(ui.on_primary)),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .child(div().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child("MinIME"))
-                            .child(div().text_size(px(11.)).text_color(rgb(TEXT2)).child("Linux 设置")),
+                            .child(div().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).text_color(ui.text).child("MinIME"))
+                            .child(div().text_size(px(11.)).text_color(ui.subtle).child("Linux 设置")),
                     ),
             )
             .child(self.nav_item("nav-input", Page::Input, "icons/keyboard.svg", "输入", cx))
@@ -841,7 +855,7 @@ impl Settings {
         cx: &mut Context<Self>,
     ) -> Div {
         let on = self.ini.get_bool(section, key, default);
-        row(
+        self.row(
             title,
             desc.map(SharedString::from),
             Switch::new(id).checked(on).on_click(cx.listener(move |this, v: &bool, _, cx| this.set_bool(section, key, *v, cx))),
@@ -927,6 +941,7 @@ impl Settings {
     }
 
     fn scheme_card(&self, cx: &mut Context<Self>) -> Div {
+        let ui = &self.ui;
         const SCHEMES: [(&str, &str); 3] = [("Quanpin", "全拼"), ("Shuangpin", "双拼"), ("Wubi", "五笔")];
         const SP: [(&str, &str); 7] = [
             ("Xiaohe", "小鹤"),
@@ -943,7 +958,7 @@ impl Settings {
             "Wubi" => "五笔下不出整句模型候选，也不走云输入",
             _ => "全拼支持整句模型候选和云输入",
         };
-        let mut c = card().child(row("输入方案", Some(desc.into()), self.choice_picker("InputScheme", "Quanpin", &SCHEMES, cx), scheme == "Quanpin"));
+        let mut c = self.card().child(self.row("输入方案", Some(desc.into()), self.choice_picker("InputScheme", "Quanpin", &SCHEMES, cx), scheme == "Quanpin"));
         if scheme == "Shuangpin" {
             c = c.child(
                 div()
@@ -952,13 +967,13 @@ impl Settings {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .child(div().text_size(px(15.)).text_color(rgb(TEXT)).child("双拼方案"))
+                    .child(div().text_size(px(15.)).text_color(ui.text).child("双拼方案"))
                     .child(self.choice_picker("ShuangpinScheme", "Xiaohe", &SP, cx)),
             );
         }
         if scheme == "Wubi" {
             c = c
-                .child(row("五笔版本", Some("换版本会重启引擎".into()), self.wubi_version_picker(cx), false))
+                .child(self.row("五笔版本", Some("换版本会重启引擎".into()), self.wubi_version_picker(cx), false))
                 .child(self.switch_row("sw-wb-top", "", "WubiTopCommit", true, "第五码顶字上屏", Some("打满四码后再按键，自动上屏第一个候选"), false, cx))
                 .child(self.switch_row("sw-wb-uniq", "", "WubiUniqueCommit", false, "四码唯一自动上屏", Some("四码只有一个候选时直接上屏"), false, cx))
                 .child(self.switch_row("sw-wb-py", "", "WubiPinyin", false, "拼音混输", Some("不会五笔编码的字可以直接打拼音"), true, cx));
@@ -985,6 +1000,7 @@ impl Settings {
 
     /// 快捷键预设（fcitx5 的 KeyList 存成 [段] 0=…；空段表示“不使用”）
     fn key_picker(&self, section: &'static str, default: &str, opts: &'static [(&'static str, &'static str)], cx: &mut Context<Self>) -> Div {
+        let ui = &self.ui;
         let cur = if let Some(v) = self.ini.get(section, "0") {
             v
         } else if self.ini.has_section(section) {
@@ -1006,12 +1022,53 @@ impl Settings {
             })));
         }
         if !opts.iter().any(|(v, _)| *v == cur) {
-            d = d.child(div().text_size(px(12.)).text_color(rgb(TEXT2)).child(format!("当前：{cur}")));
+            d = d.child(div().text_size(px(12.)).text_color(ui.subtle).child(format!("当前：{cur}")));
         }
         d
     }
 
+    fn change_candidate_font(&mut self, size: u8, cx: &mut Context<Self>) {
+        if self.font_pending || self.candidate_font.is_none() || self.candidate_font == Some(size) {
+            return;
+        }
+        // 同步程序会保存配置并重载 Fcitx。后台串行执行，避免连续点击造成并发写入。
+        self.font_pending = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let ok = cx.background_spawn(async move { appearance::set_candidate_font_size(size) }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.font_pending = false;
+                this.candidate_font = appearance::candidate_font_size();
+                if !ok {
+                    this.toast = Some(("未能应用候选窗字号，请检查 MinIME 外观设置".into(), false, Instant::now()));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn candidate_font_row(&self, size: u8, cx: &mut Context<Self>) -> Div {
+        let button = |id: &'static str, label: &'static str, next: u8| {
+            Button::new(id)
+                .label(label)
+                .small()
+                .outline()
+                .disabled(self.font_pending || next == size)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.change_candidate_font(next, cx)))
+        };
+        let stepper = div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child(button("font-dec", "−", if size <= 10 { size } else { (size - 1).min(18) }))
+            .child(div().w(px(46.)).text_center().text_size(px(15.)).text_color(self.ui.text).child(format!("{size} pt")))
+            .child(button("font-inc", "+", if size >= 18 { size } else { (size + 1).max(10) }));
+        self.row("候选窗字号", Some("同时调整候选、提示和右键菜单的字号，桌面缩放由系统自动处理".into()), stepper, true)
+    }
+
     fn page_input(&self, cx: &mut Context<Self>) -> Div {
+        let ui = &self.ui;
         let n = self.page_size();
         let stepper = div()
             .flex()
@@ -1022,7 +1079,7 @@ impl Settings {
                 this.ini.set("", "PageSize", &v.to_string());
                 this.save(cx);
             })))
-            .child(div().w(px(20.)).text_center().text_size(px(15.)).text_color(rgb(TEXT)).child(n.to_string()))
+            .child(div().w(px(20.)).text_center().text_size(px(15.)).text_color(ui.text).child(n.to_string()))
             .child(Button::new("ps-inc").label("+").small().outline().disabled(n >= 9).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 let v = (this.page_size() + 1).min(9);
                 this.ini.set("", "PageSize", &v.to_string());
@@ -1039,9 +1096,8 @@ impl Settings {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .border_b_1()
-                    .border_color(rgb(if i + 2 >= FUZZY.len() { 0xFFFFFF } else { DIVIDER }))
-                    .child(div().text_size(px(14.)).text_color(rgb(TEXT)).child(*label))
+                    .when(i + 2 < FUZZY.len(), |d| d.border_b_1().border_color(ui.border))
+                    .child(div().text_size(px(14.)).text_color(ui.text).child(*label))
                     .child(
                         Switch::new(SharedString::from(format!("fz-{key}")))
                             .checked(on)
@@ -1057,12 +1113,13 @@ impl Settings {
             .gap(px(12.))
             .child(self.scheme_card(cx))
             .child(
-                card()
+                self.card()
                     .child(self.switch_row("sw-e2e", "", "WholeSentence", true, "整句候选", Some("用整句模型给出整句候选，长句输入更准"), false, cx))
                     .child(self.switch_row("sw-trad", "", "Traditional", false, "繁体输出", Some("候选和上屏的文字使用繁体"), false, cx))
-                    .child(row("每页候选数", None, stepper, true)),
+                    .child(self.row("每页候选数", None, stepper, self.candidate_font.is_none()))
+                    .when_some(self.candidate_font, |d, size| d.child(self.candidate_font_row(size, cx))),
             )
-            .child(card().child(self.switch_row(
+            .child(self.card().child(self.switch_row(
                 "sw-shift",
                 "",
                 "ShiftToggle",
@@ -1073,12 +1130,12 @@ impl Settings {
                 cx,
             )))
             .child(
-                card()
+                self.card()
                     .child(self.switch_row("sw-apunct", "", "AsciiPunct", false, "使用英文标点", Some("中文模式下也输出半角标点"), false, cx))
-                    .child(row("中英文标点切换", Some("打字时随时切换；其他组合键在 fcitx5 配置里设".into()), self.punct_key_picker(cx), true)),
+                    .child(self.row("中英文标点切换", Some("打字时随时切换；其他组合键在 fcitx5 配置里设".into()), self.punct_key_picker(cx), true)),
             )
             .child(
-                card()
+                self.card()
                     .child(self.switch_row(
                         "sw-sp-abc",
                         "",
@@ -1100,52 +1157,54 @@ impl Settings {
                         cx,
                     )),
             )
-            .child(card().child(row(
+            .child(self.card().child(self.row(
                 "表情候选",
                 Some("打「哈哈」「点赞」时在候选里给出表情，只能二选一".into()),
                 self.emoji_picker(cx),
                 true,
             )))
-            .child(section_title("语音输入"))
+            .child(self.section_title("语音输入"))
             .child({
-                let (desc, color) = asr_status();
-                card()
-                    .child(row_c("长按说话", Some(desc.into()), color, self.voice_hold_picker(cx), false))
-                    .child(row(
+                let (desc, color) = self.asr_status();
+                self.card()
+                    .child(self.row_c("长按说话", Some(desc.into()), color, self.voice_hold_picker(cx), false))
+                    .child(self.row(
                         "快捷键",
                         Some("按住说话，或按一下开始、再按一下或回车结束".into()),
                         self.voice_key_picker(cx),
                         true,
                     ))
             })
-            .when(!wubi, |d| d.child(section_title("模糊拼音")).child(card().child(fuzzy)))
+            .when(!wubi, |d| d.child(self.section_title("模糊拼音")).child(self.card().child(fuzzy)))
     }
 
-    fn net_status_text(&self) -> (SharedString, u32) {
+    fn net_status_text(&self) -> (SharedString, Hsla) {
+        let ui = &self.ui;
         let v = &self.net;
         if v["running"].as_bool() != Some(true) {
-            return ("网络服务未运行（systemctl --user enable --now minime-netd）".into(), RED);
+            return ("网络服务未运行（systemctl --user enable --now minime-netd）".into(), ui.error);
         }
         if !self.net_enabled() {
-            return ("已关闭，输入法完全离线".into(), TEXT2);
+            return ("已关闭，输入法完全离线".into(), ui.subtle);
         }
         if v["connected"].as_bool() == Some(true) {
-            ("已连接".into(), GREEN)
+            ("已连接".into(), ui.success)
         } else {
             let reason = v["reason"].as_str().unwrap_or("");
-            (format!("正在连接…{}", if reason.is_empty() { String::new() } else { format!("（{reason}）") }).into(), TEXT2)
+            (format!("正在连接…{}", if reason.is_empty() { String::new() } else { format!("（{reason}）") }).into(), ui.subtle)
         }
     }
 
     fn device_rows(&self, cx: &mut Context<Self>) -> Div {
+        let ui = &self.ui;
         let peers = self.net["peers"].as_array().cloned().unwrap_or_default();
-        let mut list = card();
+        let mut list = self.card();
         if peers.is_empty() {
             return list.child(
                 div()
                     .py(px(22.))
                     .text_size(px(14.))
-                    .text_color(rgb(TEXT2))
+                    .text_color(ui.subtle)
                     .child("还没有关联设备。关联后可在下方选择要同步的内容。"),
             );
         }
@@ -1182,16 +1241,16 @@ impl Settings {
                     .flex()
                     .items_center()
                     .gap(px(14.))
-                    .when(i + 1 < n, |d| d.border_b_1().border_color(rgb(DIVIDER)))
+                    .when(i + 1 < n, |d| d.border_b_1().border_color(ui.border))
                     .child(
                         div()
                             .size(px(36.))
-                            .rounded(px(10.))
-                            .bg(rgb(0xEAF8F0))
+                            .rounded(ui.radius)
+                            .bg(ui.tint)
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(icon(ico).size(px(18.)).text_color(rgb(GREEN))),
+                            .child(icon(ico).size(px(18.)).text_color(ui.primary)),
                     )
                     .child(
                         div()
@@ -1199,11 +1258,11 @@ impl Settings {
                             .flex()
                             .flex_col()
                             .gap(px(2.))
-                            .child(div().text_size(px(15.)).text_color(rgb(TEXT)).child(p["name"].as_str().unwrap_or("").to_string()))
+                            .child(div().text_size(px(15.)).text_color(ui.text).child(p["name"].as_str().unwrap_or("").to_string()))
                             .child(
                                 div()
                                     .text_size(px(12.))
-                                    .text_color(rgb(TEXT2))
+                                    .text_color(ui.subtle)
                                     .child(format!("{plat} · 微信输入法 {}", p["version"].as_str().unwrap_or(""))),
                             ),
                     )
@@ -1214,6 +1273,7 @@ impl Settings {
     }
 
     fn pair_card(&self, cx: &mut Context<Self>) -> Div {
+        let ui = &self.ui;
         let body: AnyElement = match &self.pairing {
             Pairing::ShowCode { code, until } => {
                 let left = until.saturating_duration_since(Instant::now()).as_secs();
@@ -1223,16 +1283,16 @@ impl Settings {
                         div()
                             .w(px(46.))
                             .h(px(58.))
-                            .rounded(px(10.))
-                            .bg(rgb(0xF2FBF6))
+                            .rounded(ui.radius)
+                            .bg(ui.tint)
                             .border_1()
-                            .border_color(rgb(0xBDEBD2))
+                            .border_color(ui.input)
                             .flex()
                             .items_center()
                             .justify_center()
                             .text_size(px(28.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(GREEN))
+                            .text_color(ui.primary)
                             .child(ch.to_string()),
                     );
                 }
@@ -1242,12 +1302,12 @@ impl Settings {
                     .flex_col()
                     .gap(px(14.))
                     .items_center()
-                    .child(div().text_size(px(15.)).text_color(rgb(TEXT)).child("在手机上输入本机匹配码"))
+                    .child(div().text_size(px(15.)).text_color(ui.text).child("在手机上输入本机匹配码"))
                     .child(digits)
                     .child(
                         div()
                             .text_size(px(12.))
-                            .text_color(rgb(TEXT2))
+                            .text_color(ui.subtle)
                             .child("手机打开微信输入法 → 跨设备粘贴和同步 → 关联我的其他设备，输入上面的匹配码"),
                     )
                     .child(
@@ -1255,7 +1315,7 @@ impl Settings {
                             .flex()
                             .items_center()
                             .gap(px(12.))
-                            .child(div().text_size(px(12.)).text_color(rgb(TEXT2)).child(format!("{} 分 {:02} 秒后失效", left / 60, left % 60)))
+                            .child(div().text_size(px(12.)).text_color(ui.subtle).child(format!("{} 分 {:02} 秒后失效", left / 60, left % 60)))
                             .child(Button::new("pair-cancel").label("取消").small().ghost().on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.cancel_pair();
                                 cx.notify();
@@ -1269,15 +1329,15 @@ impl Settings {
                 .flex_col()
                 .gap(px(14.))
                 .items_center()
-                .child(div().text_size(px(15.)).text_color(rgb(TEXT)).child("输入另一台设备上显示的匹配码"))
+                .child(div().text_size(px(15.)).text_color(ui.text).child("输入另一台设备上显示的匹配码"))
                 .child(div().child(OtpInput::new(&self.otp).large()))
                 .child(
                     div()
                         .text_size(px(12.))
-                        .text_color(rgb(TEXT2))
+                        .text_color(ui.subtle)
                         .child("手机打开微信输入法 → 跨设备粘贴和同步 → 关联我的其他设备，查看本机匹配码；输满 6 位自动关联"),
                 )
-                .when_some(error.clone(), |d, m| d.child(div().text_size(px(13.)).text_color(rgb(RED)).child(m)))
+                .when_some(error.clone(), |d, m| d.child(div().text_size(px(13.)).text_color(ui.error).child(m)))
                 .child(div().child(Button::new("enter-cancel").label("取消").small().ghost().on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.otp.update(cx, |s, cx| s.set_value("", window, cx));
                     this.cancel_pair();
@@ -1289,7 +1349,7 @@ impl Settings {
                 .flex()
                 .items_center()
                 .gap(px(12.))
-                .child(div().flex_1().min_w(px(0.)).text_size(px(14.)).text_color(rgb(TEXT)).child(match &self.pairing {
+                .child(div().flex_1().min_w(px(0.)).text_size(px(14.)).text_color(ui.text).child(match &self.pairing {
                     Pairing::Busy(msg) => msg.clone(),
                     _ if self.net_enabled() => "网络连接后将显示本机匹配码".into(),
                     _ => "请先打开「跨设备粘贴和同步」，联网后将显示本机匹配码".into(),
@@ -1304,15 +1364,15 @@ impl Settings {
                 .flex()
                 .items_center()
                 .gap(px(10.))
-                .child(icon("icons/circle-check.svg").size(px(20.)).text_color(rgb(GREEN)))
-                .child(div().text_size(px(15.)).text_color(rgb(GREEN)).child(msg.clone()))
+                .child(icon("icons/circle-check.svg").size(px(20.)).text_color(ui.success))
+                .child(div().text_size(px(15.)).text_color(ui.success).child(msg.clone()))
                 .into_any_element(),
             Pairing::Idle | Pairing::Failed(_) => {
                 let failed = if let Pairing::Failed(m) = &self.pairing { Some(m.clone()) } else { None };
                 div()
                     .flex()
                     .flex_col()
-                    .child(row(
+                    .child(self.row(
                         "显示本机匹配码",
                         Some("在手机上输入这个码完成关联".into()),
                         Button::new("pair-show").label("关联设备").primary().on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1320,7 +1380,7 @@ impl Settings {
                         })),
                         false,
                     ))
-                    .child(row(
+                    .child(self.row(
                         "输入其他设备的匹配码",
                         Some("另一台设备显示匹配码时使用".into()),
                         Button::new("pair-enter").label("输入匹配码").outline().on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -1334,14 +1394,15 @@ impl Settings {
                         })),
                         failed.is_none(),
                     ))
-                    .when_some(failed, |d, m| d.child(div().py(px(10.)).text_size(px(13.)).text_color(rgb(RED)).child(m)))
+                    .when_some(failed, |d, m| d.child(div().py(px(10.)).text_size(px(13.)).text_color(ui.error).child(m)))
                     .into_any_element()
             }
         };
-        card().child(body)
+        self.card().child(body)
     }
 
     fn page_devices(&self, cx: &mut Context<Self>) -> Div {
+        let ui = &self.ui;
         let enabled = self.net_enabled();
         let connected = self.net["connected"].as_bool() == Some(true);
         let (status, color) = self.net_status_text();
@@ -1351,7 +1412,7 @@ impl Settings {
             .flex_col()
             .gap(px(12.))
             .child(
-                card().child(row_c(
+                self.card().child(self.row_c(
                     "跨设备粘贴和同步",
                     Some(status),
                     color,
@@ -1370,21 +1431,21 @@ impl Settings {
                     div()
                         .px(px(4.))
                         .text_size(px(13.))
-                        .text_color(rgb(TEXT2))
+                        .text_color(ui.subtle)
                         .child("以下功能需联网后使用。打开后会以匿名设备身份连接微信输入法服务器，不需要登录微信。"),
                 )
             })
             // 匹配码放在设备列表前，已有多台设备时也能直接看到。
             .when((enabled && connected) || matches!(self.pairing, Pairing::WaitingForConnection), |d| {
-                d.child(section_title("关联新设备")).child(self.pair_card(cx))
+                d.child(self.section_title("关联新设备")).child(self.pair_card(cx))
             })
             .when(enabled, |d| {
-                d.child(section_title("我的设备"))
+                d.child(self.section_title("我的设备"))
                     .child(self.device_rows(cx))
-                    .when(connected, |d| d.child(section_title("换机助手")).child(self.migrate_card(cx)))
-                    .child(section_title("同步内容"))
+                    .when(connected, |d| d.child(self.section_title("换机助手")).child(self.migrate_card(cx)))
+                    .child(self.section_title("同步内容"))
                     .child(
-                        card()
+                        self.card()
                             .child(self.switch_row(
                                 "sw-clip",
                                 "Network",
@@ -1416,8 +1477,8 @@ impl Settings {
                                 cx,
                             )),
                     )
-                    .child(section_title("云输入（实验）"))
-                    .child(card().child(self.switch_row(
+                    .child(self.section_title("云输入（实验）"))
+                    .child(self.card().child(self.switch_row(
                         "sw-cloud",
                         "Network",
                         "CloudInput",
@@ -1427,10 +1488,10 @@ impl Settings {
                         true,
                         cx,
                     )))
-                    .child(section_title("本机"))
+                    .child(self.section_title("本机"))
                     .child(
-                        card()
-                            .child(row(
+                        self.card()
+                            .child(self.row(
                                 "设备名称",
                                 Some("显示在其他设备的「我的设备」里，保存后同步到已关联的设备".into()),
                                 div()
@@ -1448,7 +1509,7 @@ impl Settings {
                                     }))),
                                 uin.is_none(),
                             ))
-                            .when_some(uin, |d, u| d.child(row("设备 ID", None, div().text_size(px(13.)).text_color(rgb(TEXT2)).child(u.to_string()), true))),
+                            .when_some(uin, |d, u| d.child(self.row("设备 ID", None, div().text_size(px(13.)).text_color(ui.subtle).child(u.to_string()), true))),
                     )
             })
     }
@@ -1486,24 +1547,25 @@ impl Settings {
     }
 
     fn services_card(&self, cx: &mut Context<Self>) -> Div {
-        let mut c = card();
+        let ui = &self.ui;
+        let mut c = self.card();
         for (i, (unit, name, desc)) in SERVICES.iter().enumerate() {
             let (unit, name): (&'static str, &'static str) = (unit, name);
             let state = self.svc[i].as_str();
             let (label, color) = match state {
-                "active" => ("运行中", GREEN),
-                "activating" | "reloading" => ("启动中", TEXT2),
-                "" => ("…", TEXT2),
-                "inactive" => ("没有运行", RED),
-                "failed" => ("出错了", RED),
-                _ => ("没有安装", RED),
+                "active" => ("运行中", ui.success),
+                "activating" | "reloading" => ("启动中", ui.subtle),
+                "" => ("…", ui.subtle),
+                "inactive" => ("没有运行", ui.error),
+                "failed" => ("出错了", ui.error),
+                _ => ("没有安装", ui.error),
             };
             let busy = unit == "minime-engined.service" && self.restarting.is_some();
             let right = div()
                 .flex()
                 .items_center()
                 .gap(px(10.))
-                .child(div().text_size(px(13.)).text_color(rgb(color)).child(if busy { "重启中…" } else { label }))
+                .child(div().text_size(px(13.)).text_color(color).child(if busy { "重启中…" } else { label }))
                 .child(
                     Button::new(SharedString::from(format!("svc-{i}")))
                         .label("重启")
@@ -1521,7 +1583,7 @@ impl Settings {
             } else {
                 SharedString::from(*desc)
             };
-            c = c.child(row(name, Some(desc), right, i + 1 == SERVICES.len()));
+            c = c.child(self.row(name, Some(desc), right, i + 1 == SERVICES.len()));
         }
         c
     }
@@ -1537,23 +1599,24 @@ impl Settings {
     }
 
     fn page_about(&self, cx: &mut Context<Self>) -> Div {
-        let item = |k: &'static str, v: String, last: bool| row(k, None, div().text_size(px(13.)).text_color(rgb(TEXT2)).child(v), last);
+        let ui = &self.ui;
+        let item = |k: &'static str, v: String, last: bool| self.row(k, None, div().text_size(px(13.)).text_color(ui.subtle).child(v), last);
         div()
             .flex()
             .flex_col()
             .gap(px(12.))
-            .child(section_title("服务"))
+            .child(self.section_title("服务"))
             .child(self.services_card(cx))
-            .child(section_title("反馈问题"))
-            .child(card().child(row(
+            .child(self.section_title("反馈问题"))
+            .child(self.card().child(self.row(
                 "复制诊断信息",
                 Some("版本、系统、键盘布局、服务状态和最近的日志，已去掉用户名、主机名和设备标识。反馈问题时贴到 GitHub Issue 里".into()),
                 Button::new("diag-copy").label("复制").small().outline().on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.copy_diagnostics(cx))),
                 true,
             )))
-            .child(section_title("版本"))
+            .child(self.section_title("版本"))
             .child(
-                card()
+                self.card()
                     .child(item("设置程序", format!("minime-settings {}", env!("CARGO_PKG_VERSION")), false))
                     .child(item("配置文件", conf::path().display().to_string(), false))
                     .child(item("网络服务", netd::socket_path().display().to_string(), true)),
@@ -1562,7 +1625,7 @@ impl Settings {
                 div()
                     .px(px(4.))
                     .text_size(px(12.))
-                    .text_color(rgb(TEXT2))
+                    .text_color(ui.subtle)
                     .child("这是在 Linux 上运行微信输入法引擎的社区项目，与腾讯无关。图标来自 Lucide（ISC 许可）。"),
             )
     }
@@ -1708,11 +1771,12 @@ impl Settings {
     }
 
     fn page_phrases(&self, cx: &mut Context<Self>) -> Div {
+        let ui = &self.ui;
         let editing = self.hot_edit.is_some();
-        let form = card()
+        let form = self.card()
             .py(px(14.))
             .gap(px(10.))
-            .child(div().text_size(px(15.)).text_color(rgb(TEXT)).child(if editing { "编辑常用语" } else { "添加常用语" }))
+            .child(div().text_size(px(15.)).text_color(ui.text).child(if editing { "编辑常用语" } else { "添加常用语" }))
             .child(
                 div()
                     .flex()
@@ -1733,12 +1797,12 @@ impl Settings {
                         })))
                     }),
             )
-            .when_some(self.hot_error.clone(), |d, e| d.child(div().text_size(px(13.)).text_color(rgb(RED)).child(e)));
+            .when_some(self.hot_error.clone(), |d, e| d.child(div().text_size(px(13.)).text_color(ui.error).child(e)));
 
         let n = self.hot.items.len();
-        let mut list = card();
+        let mut list = self.card();
         if n == 0 {
-            list = list.child(div().py(px(22.)).text_size(px(14.)).text_color(rgb(TEXT2)).child("还没有常用语。"));
+            list = list.child(div().py(px(22.)).text_size(px(14.)).text_color(ui.subtle).child("还没有常用语。"));
         }
         for (i, h) in self.hot.items.iter().enumerate() {
             let id = h.id.clone();
@@ -1751,22 +1815,22 @@ impl Settings {
                 .flex()
                 .items_center()
                 .gap(px(14.))
-                .when(i + 1 < n, |d| d.border_b_1().border_color(rgb(DIVIDER)))
+                .when(i + 1 < n, |d| d.border_b_1().border_color(ui.border))
                 .child(
                     div()
                         .flex_none()
                         .min_w(px(56.))
                         .px(px(10.))
                         .py(px(4.))
-                        .rounded(px(8.))
-                        .bg(rgb(0xEAF8F0))
+                        .rounded(ui.radius)
+                        .bg(ui.tint)
                         .text_size(px(13.))
                         .font_family("monospace")
-                        .text_color(rgb(GREEN))
+                        .text_color(ui.primary)
                         .text_center()
                         .child(key.clone()),
                 )
-                .child(div().flex_1().text_size(px(15.)).text_color(rgb(TEXT)).child(text.clone()))
+                .child(div().flex_1().text_size(px(15.)).text_color(ui.text).child(text.clone()))
                 .child(
                     Button::new(SharedString::from(format!("hot-edit-{i}"))).label("编辑").small().ghost().on_click(cx.listener(
                         move |this, _: &ClickEvent, window, cx| {
@@ -1806,11 +1870,11 @@ impl Settings {
                 div()
                     .px(px(4.))
                     .text_size(px(13.))
-                    .text_color(rgb(TEXT2))
+                    .text_color(ui.subtle)
                     .child(format!("输入快捷字母（例如 sss）时，对应的短语会排在第一个候选。{synced}。")),
             )
             .child(form)
-            .child(section_title("我的常用语"))
+            .child(self.section_title("我的常用语"))
             .child(list)
     }
 }
@@ -1945,20 +2009,21 @@ impl Settings {
 
     /// 「模型」页顶上的「官方文件」卡片：三项的状态，缺了就给下载入口（打开引导页）
     fn official_card(&self, cx: &mut Context<Self>) -> Div {
-        let mut c = card();
+        let ui = &self.ui;
+        let mut c = self.card();
         let n = fetch::ITEMS.len();
         let mut dev = false;
         for (i, (id, name, _, size)) in fetch::ITEMS.iter().enumerate() {
             let (inst, other) = fetch::ready(id);
             dev |= other.is_some();
             let (t, col) = if other.is_some() {
-                ("已就绪", GREEN)
+                ("已就绪", ui.success)
             } else if inst {
-                ("已下载", GREEN)
+                ("已下载", ui.success)
             } else if *id == "engine" {
-                ("未下载（必需）", RED)
+                ("未下载（必需）", ui.error)
             } else {
-                ("未下载", TEXT2)
+                ("未下载", ui.subtle)
             };
             let desc: SharedString = if let Some(d) = &other {
                 format!("引擎服务在用 {}（不是从这里下载的）", d.display()).into()
@@ -1967,13 +2032,13 @@ impl Settings {
             } else {
                 format!("下载{size}").into()
             };
-            c = c.child(row(*name, Some(desc), div().text_size(px(13.)).text_color(rgb(col)).child(t), false));
+            c = c.child(self.row(*name, Some(desc), div().text_size(px(13.)).text_color(col).child(t), false));
             let _ = n;
         }
         let missing = fetch::ITEMS.iter().filter(|(id, ..)| !fetch::ready(id).0).count();
         // 引擎来自别处（开发环境）：minime-fetch setup 只认下载目录，「重新配置」会失败，不给按钮
         if missing == 0 && dev && !fetch::installed("engine") {
-            return c.child(row(
+            return c.child(self.row(
                 "下载与配置",
                 Some("文件都已就绪：引擎服务用的是开发目录里的文件，不需要下载".into()),
                 div(),
@@ -1987,7 +2052,7 @@ impl Settings {
         } else {
             ("重新配置", "重新启用引擎服务、把 MinIME 加进 fcitx5")
         };
-        c.child(row(
+        c.child(self.row(
             "下载与配置",
             Some(desc.into()),
             Button::new("official-open").label(label).small().primary().on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_welcome(cx))),
@@ -1997,6 +2062,7 @@ impl Settings {
 
     /// 第一次运行的引导：欢迎 → 选择要下载的 → 进度 → 完成
     fn welcome_view(&self, cx: &mut Context<Self>) -> Div {
+        let ui = &self.ui;
         let job = &self.fetch_job;
         // 0 选择 / 1 下载 / 2 完成（出错也算 2）
         let step = if job.running { 1 } else if job.finished { 2 } else { 0 };
@@ -2005,12 +2071,12 @@ impl Settings {
         // 顶部：标志 + 标题
         let logo = div()
             .size(px(64.))
-            .rounded(px(18.))
-            .bg(rgb(GREEN))
+            .rounded(ui.panel_radius)
+            .bg(ui.primary)
             .flex()
             .items_center()
             .justify_center()
-            .child(icon("icons/keyboard.svg").size(px(32.)).text_color(rgb(0xFFFFFF)));
+            .child(icon("icons/keyboard.svg").size(px(32.)).text_color(ui.on_primary));
         let (title, sub): (&str, String) = match (step, failed) {
             (0, _) => ("欢迎使用 MinIME", "在 Linux 上使用微信输入法的官方引擎。开始之前，需要从腾讯官方下载引擎文件，选好后点「开始下载」。".into()),
             (1, _) => ("正在准备", "文件下载完会自动配置，可以先去做别的，不要关掉这个窗口。".into()),
@@ -2023,7 +2089,7 @@ impl Settings {
         for (k, name) in ["选择", "下载", "完成"].iter().enumerate() {
             let on = k <= step;
             if k > 0 {
-                steps = steps.child(div().w(px(28.)).h(px(2.)).rounded_full().bg(rgb(if on { GREEN } else { 0xDDE0E4 })));
+                steps = steps.child(div().w(px(28.)).h(px(2.)).rounded_full().bg(if on { ui.primary } else { ui.border }));
             }
             steps = steps.child(
                 div()
@@ -2038,17 +2104,17 @@ impl Settings {
                             .items_center()
                             .justify_center()
                             .text_size(px(11.))
-                            .bg(rgb(if on { GREEN } else { 0xDDE0E4 }))
-                            .text_color(rgb(if on { 0xFFFFFF } else { TEXT2 }))
+                            .bg(if on { ui.primary } else { ui.border })
+                            .text_color(if on { ui.on_primary } else { ui.text })
                             .child(format!("{}", k + 1)),
                     )
-                    .child(div().text_size(px(13.)).text_color(rgb(if k == step { TEXT } else { TEXT2 })).child(*name)),
+                    .child(div().text_size(px(13.)).text_color(if k == step { ui.text } else { ui.subtle }).child(*name)),
             );
         }
 
         // 三张选项卡
         let icons = ["icons/package.svg", "icons/sparkles.svg", "icons/mic.svg"];
-        let tags = [("必需", RED), ("推荐", GREEN), ("可选", TEXT2)];
+        let tags = [("必需", ui.error), ("推荐", ui.primary), ("可选", ui.subtle)];
         let mut cards = div().w_full().flex().flex_col().gap(px(10.));
         for (i, (id, name, desc, size)) in fetch::ITEMS.iter().enumerate() {
             let inst = fetch::ready(id).0;
@@ -2057,30 +2123,30 @@ impl Settings {
             let locked = inst || i == 0 || step != 0;
             let right: AnyElement = if step != 0 && !st.stage.is_empty() {
                 let (t, col) = match st.stage.as_str() {
-                    "download" if st.total > 0 => (format!("{}%", st.done * 100 / st.total.max(1)), TEXT),
-                    "download" => ("连接中…".into(), TEXT2),
-                    "verify" => ("校验中…".into(), TEXT2),
-                    "extract" => ("解包中…".into(), TEXT2),
-                    "done" => ("已完成".into(), GREEN),
-                    "skip" => ("已下载".into(), GREEN),
-                    _ => (String::new(), TEXT2),
+                    "download" if st.total > 0 => (format!("{}%", st.done * 100 / st.total.max(1)), ui.text),
+                    "download" => ("连接中…".into(), ui.subtle),
+                    "verify" => ("校验中…".into(), ui.subtle),
+                    "extract" => ("解包中…".into(), ui.subtle),
+                    "done" => ("已完成".into(), ui.success),
+                    "skip" => ("已下载".into(), ui.success),
+                    _ => (String::new(), ui.subtle),
                 };
-                div().text_size(px(13.)).text_color(rgb(col)).child(t).into_any_element()
+                div().text_size(px(13.)).text_color(col).child(t).into_any_element()
             } else if inst {
-                div().text_size(px(13.)).text_color(rgb(GREEN)).child("已下载").into_any_element()
+                div().text_size(px(13.)).text_color(ui.success).child("已下载").into_any_element()
             } else {
                 // 勾选圈
                 let mark = if picked {
-                    div().size(px(22.)).rounded_full().bg(rgb(GREEN)).flex().items_center().justify_center()
-                        .child(div().text_size(px(13.)).text_color(rgb(0xFFFFFF)).child("✓"))
+                    div().size(px(22.)).rounded_full().bg(ui.primary).flex().items_center().justify_center()
+                        .child(div().text_size(px(13.)).text_color(ui.on_primary).child("✓"))
                 } else {
-                    div().size(px(22.)).rounded_full().border_2().border_color(rgb(0xC9CDD2))
+                    div().size(px(22.)).rounded_full().border_2().border_color(ui.input)
                 };
                 div()
                     .flex()
                     .items_center()
                     .gap(px(12.))
-                    .child(div().text_size(px(13.)).text_color(rgb(TEXT2)).child(*size))
+                    .child(div().text_size(px(13.)).text_color(ui.subtle).child(*size))
                     .child(mark)
                     .into_any_element()
             };
@@ -2091,8 +2157,8 @@ impl Settings {
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(div().h(px(6.)).w_full().rounded_full().bg(rgb(0xE8EBEE)).child(div().h_full().rounded_full().bg(rgb(GREEN)).w(relative(frac))))
-                    .child(div().text_size(px(12.)).text_color(rgb(TEXT2)).child(format!(
+                    .child(div().h(px(6.)).w_full().rounded_full().bg(ui.border).child(div().h_full().rounded_full().bg(ui.primary).w(relative(frac))))
+                    .child(div().text_size(px(12.)).text_color(ui.subtle).child(format!(
                         "{:.1} / {:.1} MB · {:.1} MB/s",
                         fetch::mb(st.done),
                         fetch::mb(st.total),
@@ -2105,10 +2171,10 @@ impl Settings {
                 .w_full()
                 .px(px(18.))
                 .py(px(14.))
-                .rounded(px(14.))
-                .bg(rgb(0xFFFFFF))
+                .rounded(ui.panel_radius)
+                .bg(ui.surface)
                 .border_2()
-                .border_color(rgb(if picked && step == 0 && !inst { GREEN } else { 0xFFFFFF }))
+                .border_color(if picked && step == 0 && !inst { ui.primary } else { ui.surface })
                 .flex()
                 .flex_col()
                 .when(!locked, |d| d.cursor_pointer())
@@ -2127,12 +2193,12 @@ impl Settings {
                             div()
                                 .size(px(40.))
                                 .flex_shrink_0()
-                                .rounded(px(10.))
-                                .bg(rgb(0xE7F7EE))
+                                .rounded(ui.radius)
+                                .bg(ui.tint)
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(icon(icons[i]).size(px(20.)).text_color(rgb(GREEN))),
+                                .child(icon(icons[i]).size(px(20.)).text_color(ui.primary)),
                         )
                         .child(
                             div()
@@ -2146,19 +2212,19 @@ impl Settings {
                                         .flex()
                                         .items_center()
                                         .gap(px(8.))
-                                        .child(div().text_size(px(15.)).font_weight(FontWeight::MEDIUM).text_color(rgb(TEXT)).child(*name))
+                                        .child(div().text_size(px(15.)).font_weight(FontWeight::MEDIUM).text_color(ui.text).child(*name))
                                         .child(
                                             div()
                                                 .px(px(6.))
-                                                .rounded(px(4.))
+                                                .rounded(ui.radius.min(px(4.)))
                                                 .border_1()
-                                                .border_color(rgb(tag_col))
+                                                .border_color(tag_col)
                                                 .text_size(px(11.))
-                                                .text_color(rgb(tag_col))
+                                                .text_color(tag_col)
                                                 .child(tag),
                                         ),
                                 )
-                                .child(div().text_size(px(12.)).line_height(px(18.)).text_color(rgb(TEXT2)).child(*desc)),
+                                .child(div().text_size(px(12.)).line_height(px(18.)).text_color(ui.subtle).child(*desc)),
                         )
                         .child(div().flex_shrink_0().child(right)),
                 )
@@ -2170,12 +2236,12 @@ impl Settings {
         let setup = &job.items[3];
         let setup_line = (step != 0).then(|| {
             let (t, col) = match setup.stage.as_str() {
-                "run" => ("正在启动引擎服务、把 MinIME 加进 fcitx5…", TEXT2),
-                "done" => ("引擎服务已启动，MinIME 已加进 fcitx5", GREEN),
-                _ if job.running => ("下载完会自动启动引擎服务、把 MinIME 加进 fcitx5", TEXT2),
-                _ => ("", TEXT2),
+                "run" => ("正在启动引擎服务、把 MinIME 加进 fcitx5…", ui.subtle),
+                "done" => ("引擎服务已启动，MinIME 已加进 fcitx5", ui.success),
+                _ if job.running => ("下载完会自动启动引擎服务、把 MinIME 加进 fcitx5", ui.subtle),
+                _ => ("", ui.subtle),
             };
-            div().text_size(px(13.)).text_color(rgb(col)).child(t)
+            div().text_size(px(13.)).text_color(col).child(t)
         });
 
         // 按钮
@@ -2223,17 +2289,17 @@ impl Settings {
         let mut logs = div().flex().flex_col().gap(px(3.));
         if step == 2 {
             for l in &job.logs {
-                logs = logs.child(div().text_size(px(12.)).text_color(rgb(TEXT2)).child(l.clone()));
+                logs = logs.child(div().text_size(px(12.)).text_color(ui.subtle).child(l.clone()));
             }
         }
         let big = match (step, failed) {
-            (2, false) => Some(icon("icons/circle-check.svg").size(px(44.)).text_color(rgb(GREEN))),
-            (2, true) => Some(icon("icons/circle-alert.svg").size(px(44.)).text_color(rgb(RED))),
+            (2, false) => Some(icon("icons/circle-check.svg").size(px(44.)).text_color(ui.success)),
+            (2, true) => Some(icon("icons/circle-alert.svg").size(px(44.)).text_color(ui.error)),
             _ => None,
         };
         let missing_bin = fetch::fetch_bin().is_none();
 
-        let scroll = div().id("welcome").size_full().bg(rgb(PAGE_BG)).overflow_y_scroll().flex().justify_center().child(
+        let scroll = div().id("welcome").size_full().bg(ui.canvas).overflow_y_scroll().flex().justify_center().child(
             div()
                 .w_full()
                 .max_w(px(600.))
@@ -2245,12 +2311,12 @@ impl Settings {
                 .items_center()
                 .gap(px(18.))
                 .child(big.map(|b| b.into_any_element()).unwrap_or_else(|| logo.into_any_element()))
-                .child(div().text_size(px(26.)).font_weight(FontWeight::MEDIUM).text_color(rgb(TEXT)).child(title))
-                .child(div().text_size(px(14.)).line_height(px(22.)).text_color(rgb(if failed { RED } else { TEXT2 })).text_center().child(sub))
+                .child(div().text_size(px(26.)).font_weight(FontWeight::MEDIUM).text_color(ui.text).child(title))
+                .child(div().text_size(px(14.)).line_height(px(22.)).text_color(if failed { ui.error } else { ui.subtle }).text_center().child(sub))
                 .child(steps)
                 .child(cards)
                 .when_some(setup_line, |d, l| d.child(l))
-                .when(missing_bin, |d| d.child(div().text_size(px(13.)).text_color(rgb(RED)).child("没有找到 minime-fetch：MinIME 的软件包可能没装完整")))
+                .when(missing_bin, |d| d.child(div().text_size(px(13.)).text_color(ui.error).child("没有找到 minime-fetch：MinIME 的软件包可能没装完整")))
                 .child(actions)
                 .child(logs)
                 .child(
@@ -2258,7 +2324,7 @@ impl Settings {
                         .pt(px(6.))
                         .text_size(px(12.))
                         .line_height(px(18.))
-                        .text_color(rgb(0x9AA0A6))
+                        .text_color(ui.subtle)
                         .text_center()
                         .child("这些文件属于腾讯，MinIME 不分发；从腾讯官方下载地址下载，校验后只保存在本机（~/.local/share/minime/official）。"),
                 ),
@@ -2267,6 +2333,7 @@ impl Settings {
     }
 
     fn page_models(&self, cx: &mut Context<Self>) -> Div {
+        let ui = &self.ui;
         let model_title = |name: &str| {
             let (t, _) = dicts::model_info(name);
             let short = name.trim_end_matches(".bin");
@@ -2277,7 +2344,7 @@ impl Settings {
         e2e.sort_by_key(|p| (p.name.starts_with("e2enr"), p.name.clone()));
         let on = self.ini.get_bool("", "WholeSentence", true);
         let n = e2e.len();
-        let mut e2e_card = card();
+        let mut e2e_card = self.card();
         for (i, p) in e2e.iter().enumerate() {
             let used = !p.name.starts_with("e2enr");
             let mut meta = vec![dicts::model_info(&p.name).1.to_string()];
@@ -2286,11 +2353,11 @@ impl Settings {
                 meta.push("官方已下架".into());
             }
             let status = if used {
-                if on { ("使用中", GREEN) } else { ("整句候选已关", TEXT2) }
+                if on { ("使用中", ui.success) } else { ("整句候选已关", ui.subtle) }
             } else {
-                ("暂不支持", TEXT2)
+                ("暂不支持", ui.subtle)
             };
-            e2e_card = e2e_card.child(dict_row("icons/cpu.svg", model_title(&p.name), meta, Some(status), div(), i + 1 < n));
+            e2e_card = e2e_card.child(self.dict_row("icons/cpu.svg", model_title(&p.name), meta, Some(status), div(), i + 1 < n));
         }
         if n == 0 {
             // 库房里没有（普通用户都是这样）：显示正在使用的整句模型目录（e2e_dir_in_use → 默认下载目录）
@@ -2302,12 +2369,12 @@ impl Settings {
             if files.len() == 2 {
                 for (i, (f, size)) in files.iter().enumerate() {
                     let meta = vec![dicts::model_info(f).1.to_string(), format!("macOS 版 3.0.1 · {}", dicts::size_text(*size))];
-                    let status = if on { ("使用中", GREEN) } else { ("整句候选已关", TEXT2) };
-                    e2e_card = e2e_card.child(dict_row("icons/cpu.svg", model_title(f), meta, Some(status), div(), i + 1 < files.len()));
+                    let status = if on { ("使用中", ui.success) } else { ("整句候选已关", ui.subtle) };
+                    e2e_card = e2e_card.child(self.dict_row("icons/cpu.svg", model_title(f), meta, Some(status), div(), i + 1 < files.len()));
                 }
             } else {
                 e2e_card = e2e_card.child(
-                    div().py(px(18.)).text_size(px(13.)).text_color(rgb(TEXT2)).child("还没有下载整句模型：请运行 minime-fetch 或通过欢迎引导下载。"),
+                    div().py(px(18.)).text_size(px(13.)).text_color(ui.subtle).child("还没有下载整句模型：请运行 minime-fetch 或通过欢迎引导下载。"),
                 );
             }
         }
@@ -2318,7 +2385,7 @@ impl Settings {
         const ORDER: [&str; 6] = ["lmcnmac.bin", "nlrgpt2_nnlm.bin", "mdltrpc.bin", "hpmac_base.bin", "md.bin", "prism_v2.bin"];
         builtin.sort_by_key(|c| ORDER.iter().position(|x| *x == c.name).unwrap_or(ORDER.len()));
         let bn = builtin.len();
-        let mut core = card();
+        let mut core = self.card();
         for (i, c) in builtin.iter().enumerate() {
             let mut meta = vec![];
             let d = dicts::model_info(&c.name).1;
@@ -2326,7 +2393,7 @@ impl Settings {
                 meta.push(d.to_string());
             }
             meta.push(format!("v{} · {}", c.version, dicts::size_text(dicts::file_size(&c.path))));
-            core = core.child(dict_row(
+            core = core.child(self.dict_row(
                 "icons/cpu.svg",
                 model_title(&c.name),
                 meta,
@@ -2347,7 +2414,7 @@ impl Settings {
             })
             .collect();
         let on_n = others.len();
-        let mut other_card = card();
+        let mut other_card = self.card();
         for (i, p) in others.iter().enumerate() {
             let mut meta = vec![];
             let d = dicts::model_info(&p.name).1;
@@ -2355,27 +2422,28 @@ impl Settings {
                 meta.push(d.to_string());
             }
             meta.push(format!("v{} · {} · {}", p.version, dicts::platforms_text(&p.platforms), dicts::size_text(p.size)));
-            other_card = other_card.child(dict_row("icons/smartphone.svg", model_title(&p.name), meta, None, div(), i + 1 < on_n));
+            other_card = other_card.child(self.dict_row("icons/smartphone.svg", model_title(&p.name), meta, None, div(), i + 1 < on_n));
         }
 
         let page = div().flex().flex_col().gap(px(12.)).child(
             div()
                 .px(px(4.))
                 .text_size(px(13.))
-                .text_color(rgb(TEXT2))
+                .text_color(ui.subtle)
                 .child("模型负责给候选打分和排序。整句模型由「输入」页的整句候选开关控制。"),
         );
-        page.child(section_title("官方文件"))
+        page.child(self.section_title("官方文件"))
             .child(self.official_card(cx))
-            .child(section_title("整句模型"))
+            .child(self.section_title("整句模型"))
             .child(e2e_card)
-            .child(section_title("引擎内置模型"))
+            .child(self.section_title("引擎内置模型"))
             .child(core)
-            .child(section_title("其他平台的模型（桌面引擎每类只用一个，这些暂时只是展示）"))
+            .child(self.section_title("其他平台的模型（桌面引擎每类只用一个，这些暂时只是展示）"))
             .child(other_card)
     }
 
     fn page_dicts(&self, cx: &mut Context<Self>) -> Div {
+        let ui = &self.ui;
         // ---------- 专题词库（细胞词库）：已配置的 + 库房里还没加的
         struct CellRow {
             path: String,
@@ -2417,14 +2485,14 @@ impl Settings {
             }
         }
         let n = rows.len();
-        let mut cells = card();
+        let mut cells = self.card();
         for (i, r) in rows.into_iter().enumerate() {
             let (title, desc) = dicts::cell_info(&r.path);
             let (st, st_color) = match (r.enabled, r.loaded) {
-                (true, Some(true)) => ("已加载", GREEN),
-                (true, Some(false)) => ("加载失败", RED),
-                (true, None) => ("加载中…", TEXT2),
-                (false, _) => ("未启用", TEXT2),
+                (true, Some(true)) => ("已加载", ui.success),
+                (true, Some(false)) => ("加载失败", ui.error),
+                (true, None) => ("加载中…", ui.subtle),
+                (false, _) => ("未启用", ui.subtle),
             };
             let path = r.path.clone();
             let kind = r.kind;
@@ -2458,10 +2526,10 @@ impl Settings {
             if !r.extra.is_empty() {
                 meta.push(r.extra.clone());
             }
-            cells = cells.child(dict_row("icons/book-open.svg", title, meta, Some((st, st_color)), right, i + 1 < n));
+            cells = cells.child(self.dict_row("icons/book-open.svg", title, meta, Some((st, st_color)), right, i + 1 < n));
         }
         if n == 0 {
-            cells = cells.child(div().py(px(22.)).text_size(px(14.)).text_color(rgb(TEXT2)).child("还没有专题词库。"));
+            cells = cells.child(div().py(px(22.)).text_size(px(14.)).text_color(ui.subtle).child("还没有专题词库。"));
         }
 
         // ---------- 核心词库：按分组
@@ -2560,7 +2628,7 @@ impl Settings {
         others.sort_by_key(|p| (dicts::other_info(&p.name).0.is_empty(), p.name.clone()));
         let other_n = others.len();
         let shown = if self.open_other { other_n } else { other_n.min(6) };
-        let mut other_card = card();
+        let mut other_card = self.card();
         for (i, p) in others.iter().take(shown).enumerate() {
             let (t, d) = dicts::other_info(&p.name);
             let short = p.name.trim_end_matches(".bin").to_string();
@@ -2585,7 +2653,7 @@ impl Settings {
                     this.save_core_conf(cx);
                 },
             ));
-            other_card = other_card.child(dict_row("icons/smartphone.svg", title, meta, None, sw, i + 1 < shown || other_n > 6));
+            other_card = other_card.child(self.dict_row("icons/smartphone.svg", title, meta, None, sw, i + 1 < shown || other_n > 6));
         }
         if other_n > 6 {
             other_card = other_card.child(div().py(px(6.)).child(
@@ -2604,7 +2672,7 @@ impl Settings {
                 div()
                     .py(px(18.))
                     .text_size(px(13.))
-                    .text_color(rgb(TEXT2))
+                    .text_color(ui.subtle)
                     .child("目前没有其他平台的词库。"),
             );
         }
@@ -2617,17 +2685,17 @@ impl Settings {
                 div()
                     .px(px(4.))
                     .text_size(px(13.))
-                    .text_color(rgb(TEXT2))
+                    .text_color(ui.subtle)
                     .child("专题词库开关立即生效；核心词库和其他平台的词库改动后要重启引擎。模型在「模型」页。"),
             )
-            .when_some(self.dict_error.clone(), |d, e| d.child(div().px(px(4.)).text_size(px(13.)).text_color(rgb(RED)).child(e)));
+            .when_some(self.dict_error.clone(), |d, e| d.child(div().px(px(4.)).text_size(px(13.)).text_color(ui.error).child(e)));
         page = page
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(section_title("专题词库"))
+                    .child(self.section_title("专题词库"))
                     .child(Button::new("cell-import").label("导入词库文件…").small().outline().on_click(cx.listener(
                         |this, _: &ClickEvent, _, cx| this.import_dicts(cx),
                     ))),
@@ -2640,8 +2708,8 @@ impl Settings {
             } else {
                 ("还没有下载官方引擎。下载并启动引擎后，这里会列出它加载的核心词库。", true)
             };
-            page = page.child(section_title("核心词库")).child(
-                card().child(row(
+            page = page.child(self.section_title("核心词库")).child(
+                self.card().child(self.row(
                     "核心词库",
                     Some(msg.into()),
                     if show_btn {
@@ -2672,7 +2740,7 @@ impl Settings {
             let items: Vec<AnyElement> = raw
                 .into_iter()
                 .enumerate()
-                .map(|(i, (t, m, r))| dict_row("icons/book-open.svg", t, m, None, r, i + 1 < cnt).into_any_element())
+                .map(|(i, (t, m, r))| self.dict_row("icons/book-open.svg", t, m, None, r, i + 1 < cnt).into_any_element())
                 .collect();
             let t = titles.iter().find(|(x, _)| *x == g).map(|(_, t)| *t).unwrap_or("");
             if g == dicts::Group::System {
@@ -2681,7 +2749,7 @@ impl Settings {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .child(section_title(t))
+                        .child(self.section_title(t))
                         .child(
                             Button::new("sys-toggle")
                                 .label(if self.open_system { "收起".to_string() } else { format!("展开 {cnt} 个") })
@@ -2694,69 +2762,72 @@ impl Settings {
                         ),
                 );
                 if self.open_system {
-                    page = page.child(card().children(items));
+                    page = page.child(self.card().children(items));
                 }
             } else {
-                page = page.child(section_title(t)).child(card().children(items));
+                page = page.child(self.section_title(t)).child(self.card().children(items));
             }
         }
-        page.child(section_title("其他平台的词库（实验，追加给引擎；桌面版可能用不上）")).child(other_card)
+        page.child(self.section_title("其他平台的词库（实验，追加给引擎；桌面版可能用不上）")).child(other_card)
     }
-}
 
-/// 词库列表的一行：图标、标题、灰色说明（多段用 · 分隔）、可选状态、右侧控件。
-fn dict_row(
-    ico: &'static str,
-    title: String,
-    meta: Vec<String>,
-    status: Option<(&'static str, u32)>,
-    right: impl IntoElement,
-    divider: bool,
-) -> Div {
-    let mut line = div().flex().flex_wrap().gap(px(6.)).text_size(px(12.)).text_color(rgb(TEXT2));
-    for (i, m) in meta.into_iter().enumerate() {
-        if i > 0 {
-            line = line.child("·");
+    /// 词库列表的一行：图标、标题、灰色说明（多段用 · 分隔）、可选状态、右侧控件。
+    fn dict_row(
+        &self,
+        ico: &'static str,
+        title: String,
+        meta: Vec<String>,
+        status: Option<(&'static str, Hsla)>,
+        right: impl IntoElement,
+        divider: bool,
+    ) -> Div {
+        let ui = &self.ui;
+        let mut line = div().flex().flex_wrap().gap(px(6.)).text_size(px(12.)).text_color(ui.subtle);
+        for (i, m) in meta.into_iter().enumerate() {
+            if i > 0 {
+                line = line.child("·");
+            }
+            line = line.child(m);
         }
-        line = line.child(m);
+        if let Some((s, c)) = status {
+            line = line.child("·").child(div().text_color(c).child(s));
+        }
+        div()
+            .w_full()
+            .min_h(px(60.))
+            .py(px(10.))
+            .flex()
+            .items_center()
+            .gap(px(14.))
+            .when(divider, |d| d.border_b_1().border_color(ui.border))
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(34.))
+                    .rounded(ui.radius)
+                    .bg(ui.tint)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(ico).size(px(17.)).text_color(ui.primary)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(div().text_size(px(15.)).text_color(ui.text).child(title))
+                    .child(line),
+            )
+            .child(right)
     }
-    if let Some((s, c)) = status {
-        line = line.child("·").child(div().text_color(rgb(c)).child(s));
-    }
-    div()
-        .w_full()
-        .min_h(px(60.))
-        .py(px(10.))
-        .flex()
-        .items_center()
-        .gap(px(14.))
-        .when(divider, |d| d.border_b_1().border_color(rgb(DIVIDER)))
-        .child(
-            div()
-                .flex_none()
-                .size(px(34.))
-                .rounded(px(10.))
-                .bg(rgb(0xEAF8F0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(icon(ico).size(px(17.)).text_color(rgb(GREEN))),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(div().text_size(px(15.)).text_color(rgb(TEXT)).child(title))
-                .child(line),
-        )
-        .child(right)
 }
 
 impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ui = &self.ui;
         // GNOME 等不替程序画标题栏的桌面（客户端装饰）：自己画标题栏（关闭、最小化、最大化、拖动）
         // 和窗口边框（阴影、拖边改大小）。KDE 由 KWin 画（服务端装饰），这里什么都不加。
         let csd = matches!(window.window_decorations(), Decorations::Client { .. });
@@ -2784,15 +2855,15 @@ impl Render for Settings {
                     .flex()
                     .items_center()
                     .gap(px(10.))
-                    .child(div().size(px(8.)).rounded_full().bg(rgb(GREEN)))
-                    .child(div().text_size(px(14.)).text_color(rgb(TEXT)).child("正在重启引擎…"))
+                    .child(div().size(px(8.)).rounded_full().bg(ui.primary))
+                    .child(div().text_size(px(14.)).text_color(ui.text).child("正在重启引擎…"))
             } else {
                 div()
                     .flex()
                     .items_center()
                     .gap(px(12.))
-                    .child(div().size(px(8.)).rounded_full().bg(rgb(0xF5A524)))
-                    .child(div().text_size(px(14.)).text_color(rgb(TEXT)).child("有改动，重启引擎后生效"))
+                    .child(div().size(px(8.)).rounded_full().bg(ui.warning))
+                    .child(div().text_size(px(14.)).text_color(ui.text).child("有改动，重启引擎后生效"))
                     .child(Button::new("pill-discard").label("放弃").small().ghost().on_click(cx.listener(
                         |this, _: &ClickEvent, _, cx| this.discard_core_changes(cx),
                     )))
@@ -2812,10 +2883,10 @@ impl Render for Settings {
                         div()
                             .px(px(18.))
                             .py(px(8.))
-                            .rounded(px(24.))
-                            .bg(rgb(0xFFFFFF))
+                            .rounded(ui.panel_radius)
+                            .bg(ui.raised)
                             .border_1()
-                            .border_color(rgb(0xE3E5E8))
+                            .border_color(ui.border)
                             .shadow_lg()
                             .child(inner),
                     )
@@ -2830,11 +2901,12 @@ impl Render for Settings {
             .flex_1()
             .min_h(px(0.))
             .flex()
-            .bg(rgb(PAGE_BG))
+            .bg(ui.canvas)
+            .text_color(ui.text)
             .rounded_bl(radii.bottom_left)
             .rounded_br(radii.bottom_right)
             .font_family(self.ui_font.clone())
-            .child(self.sidebar(sidebar_width, cx))
+            .child(self.sidebar(sidebar_width, radii.bottom_left, cx))
             .child(
                 div()
                     .id("content")
@@ -2845,8 +2917,8 @@ impl Render for Settings {
                     .px(gutter)
                     .pt(px(22.))
                     .pb(px(if pill.is_some() { 96. } else { 28. }))
-                    .child(div().pb(px(14.)).text_size(px(20.)).font_weight(FontWeight::MEDIUM).text_color(rgb(TEXT)).child(title))
-                    .when_some(save_error, |d, e| d.child(div().pb(px(10.)).text_size(px(13.)).text_color(rgb(RED)).child(e)))
+                    .child(div().pb(px(14.)).text_size(px(20.)).font_weight(FontWeight::MEDIUM).text_color(ui.text).child(title))
+                    .when_some(save_error, |d, e| d.child(div().pb(px(10.)).text_size(px(13.)).text_color(ui.error).child(e)))
                     .child(content.w_full().min_w(px(430.))),
             )
             .when_some(pill, |d, p| d.child(p))
@@ -2856,10 +2928,13 @@ impl Render for Settings {
                         div()
                             .px(px(16.))
                             .py(px(9.))
-                            .rounded(px(18.))
-                            .bg(rgba(0x1A1A1AE6))
+                            .rounded(ui.panel_radius)
+                            .bg(if ok { ui.raised } else { ui.surface })
+                            .border_1()
+                            .border_color(if ok { ui.border } else { ui.error })
+                            .shadow_lg()
                             .text_size(px(13.))
-                            .text_color(rgb(if ok { 0xFFFFFF } else { 0xFFB4B4 }))
+                            .text_color(if ok { ui.text } else { ui.error })
                             .child(msg),
                     ),
                 )
@@ -2873,12 +2948,13 @@ impl Render for Settings {
         window_border().child(
             div()
                 .size_full()
+                .text_color(ui.text)
                 .flex()
                 .flex_col()
                 .when(csd, |d| {
                     d.child(
                         TitleBar::new().child(
-                            div().text_size(px(13.)).text_color(rgb(TEXT)).font_family(self.ui_font.clone()).child("MinIME 设置"),
+                            div().text_size(px(13.)).text_color(ui.text).font_family(self.ui_font.clone()).child("MinIME 设置"),
                         ),
                     )
                 })
@@ -2902,30 +2978,6 @@ fn main() {
     let _ = minime_netd::legacy::migrate(); // 旧版 wetype 目录和配置改名过来（引擎没先跑时）
     gpui_kit::application().with_assets(AppAssets).run(move |cx| {
         gpui_kit::init(cx);
-        Theme::change(ThemeMode::Light, None, cx);
-        {
-            let t = Theme::global_mut(cx);
-            // 颜色和组件 token 两边都要改（组件读 tokens）
-            macro_rules! set {
-                ($($f:ident = $c:expr),+ $(,)?) => {$(
-                    let c: Hsla = rgb($c).into();
-                    t.$f = c;
-                    t.tokens.$f = c.into();
-                )+};
-            }
-            set!(
-                primary = GREEN,
-                primary_hover = 0x06AD56,
-                primary_active = 0x059A4C,
-                primary_foreground = 0xFFFFFF,
-                button_primary = GREEN,
-                button_primary_hover = 0x06AD56,
-                button_primary_active = 0x059A4C,
-                button_primary_foreground = 0xFFFFFF,
-                ring = 0x7EDCA9,
-                switch = 0xE1E3E6,
-            );
-        }
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
