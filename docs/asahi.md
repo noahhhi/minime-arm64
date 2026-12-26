@@ -37,7 +37,20 @@ make install-asahi-host ASAHI_ARTIFACTS="$HOME/build/minime-asahi"
 
 安装器在复制前检查三个文件的 ELF 架构，保留已有配置和联网开关。Fedora 的系统插件路径默认是 `/usr/lib64/fcitx5`，其他路径可通过 `FCITX_SYSTEM_ADDONS` 指定。
 
-在 KDE Wayland 的「系统设置 → 键盘 → 虚拟键盘」选择 **Fcitx 5 (MinIME)**。该入口优先加载用户插件，保留系统插件目录，并让 KWin 管理输入法。避免再从自启动目录运行第二个 fcitx5。移除会话中全局强制设置的 `GTK_IM_MODULE` 和 `QT_IM_MODULE`，保留 `XMODIFIERS=@im=fcitx`。在 fcitx5 输入法列表中添加 MinIME。
+## KDE Wayland 与麒麟
+
+在 KDE Wayland 会话中安装前端时，安装器会配置 KWin 虚拟键盘、Fcitx 输入法列表和 Rosé Pine 明暗主题，并防止重复启动 Fcitx。登录脚本会清除强制指定的 GTK 和 Qt 输入法模块，保留 XWayland 的 XIM。已经运行的应用可能仍继承旧环境，保存工作后重新登录一次即可。通过 SSH 部署到 KDE 时可显式指定桌面集成。
+
+```bash
+scripts/asahi/install-host.sh --desktop --platform auto "$HOME/build/minime-asahi"
+~/.local/bin/minime-desktop doctor
+```
+
+`doctor` 检查插件版本、输入通道、缩放、主题和服务。运行状态请在图形会话中检查。用 `~/.local/bin/minime-desktop repair` 修复现有安装的桌面配置。缺少前端文件时重新运行安装器。修复不会更改词库和云同步选项。
+
+Asahi 的 16 KiB 页环境使用 muvm 和 FEX。麒麟的 4 KiB 页环境直接使用 FEX，需要安装 FEXInterpreter。可用 `--platform asahi`、`--platform kylin` 或 `--platform direct` 手动选择。已有 `minime-kylin.service` 的设备沿用当前引擎，跳过下节的引擎安装，保留 L540 启动器。
+
+前端变更记录保存在 `${XDG_STATE_HOME:-$HOME/.local/state}/minime/deploy`，可能包含原有 shell 配置，请妥善保管。用 `minime-desktop rollback` 撤回最近一次变更，或用 `minime-desktop uninstall` 依次撤回所有记录。引擎单独使用 `scripts/asahi/install.sh --rollback` 或 `--uninstall`，历史版本保存在 `~/.local/libexec/.minime-engine-backups`。卸载前先用 `systemctl --user disable --now` 停用本次安装后自行启用的相关服务，卸载后执行 `systemctl --user daemon-reload`。保留原有麒麟服务。
 
 ## 安装 x86-64 引擎
 

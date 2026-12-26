@@ -4,6 +4,20 @@ set -euo pipefail
 umask 077
 repo=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 cd "$repo"
+platform=auto
+args=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --platform) platform=${2:?missing platform}; shift 2 ;;
+        --desktop) args+=(--desktop); shift ;;
+        *) break ;;
+    esac
+done
+platform=$(scripts/asahi/minime-desktop platform --platform "$platform")
+launcher=/usr/bin/fcitx5
+if [[ "$platform" == kylin && -x /usr/local/bin/fcitx5-l540-wayland ]]; then
+    launcher=/usr/local/bin/fcitx5-l540-wayland
+fi
 config=${XDG_CONFIG_HOME:-$HOME/.config}
 data=${XDG_DATA_HOME:-$HOME/.local/share}
 bin="$HOME/.local/bin"
@@ -40,16 +54,14 @@ stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
 place() {
     local mode=$1 src=$2 dst=$3
-    if ! cmp -s -- "$src" "$dst"; then
-        install -D --backup=numbered -m "$mode" -- "$src" "$dst"
-    fi
+    printf '%s\0%s\0%s\0' "$mode" "$src" "$dst" >> "$stage/manifest"
 }
 sed 's|^ExecStart=/usr/bin/minime-netd$|ExecStart=%h/.local/bin/minime-netd\nUMask=0077|' \
     packaging/systemd/minime-netd.service > "$stage/minime-netd.service"
-python3 -I - "$stage" "$bin" "$addons" "$system_addons" <<'PYTHON'
+python3 -I - "$stage" "$bin" "$addons" "$system_addons" "$launcher" <<'PYTHON'
 from pathlib import Path
 import sys
-stage, binary, addons, system = map(Path, sys.argv[1:])
+stage, binary, addons, system, launcher = map(Path, sys.argv[1:])
 if ':' in str(addons) + str(system):
     sys.exit('FCITX_ADDON_DIRS cannot contain a colon in a directory name')
 
@@ -71,13 +83,14 @@ Comment=Fcitx 5 with the local ARM64 MinIME frontend
 Type=Application
 NoDisplay=true
 Icon=fcitx
-Exec=/usr/bin/env -u GTK_IM_MODULE -u QT_IM_MODULE {env} /usr/bin/fcitx5
+Exec=/usr/bin/env -u GTK_IM_MODULE -u QT_IM_MODULE {env} {launcher}
 Terminal=false
 StartupNotify=false
 X-KDE-Wayland-VirtualKeyboard=true
 X-KDE-Wayland-Interfaces=org_kde_plasma_window_management
 """)
 PYTHON
+place 755 scripts/asahi/minime-desktop "$bin/minime-desktop"
 place 755 "$plugin" "$addons/libminime.so"
 place 755 "$settings" "$bin/minime-settings"
 place 755 "$netd" "$bin/minime-netd"
@@ -92,5 +105,5 @@ place 644 "$stage/minime-netd.service" "$config/systemd/user/minime-netd.service
 for entry in "$stage"/*.desktop; do
     place 644 "$entry" "$apps/${entry##*/}"
 done
-echo "Installed the ARM64 frontend. Select Fcitx 5 (MinIME) in KDE's virtual keyboard settings."
-echo "See docs/asahi.md for the guest engine and optional pairing."
+scripts/asahi/minime-desktop apply --manifest "$stage/manifest" --platform "$platform" "${args[@]}"
+echo "Installed the ARM64 frontend. Run ~/.local/bin/minime-desktop doctor to check setup."

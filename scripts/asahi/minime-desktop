@@ -1,0 +1,541 @@
+#!/usr/bin/python3 -I
+"""User-level KDE integration and reversible ARM64 installs."""
+
+import argparse
+import configparser
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+home = Path.home()
+cfg = Path(os.getenv("XDG_CONFIG_HOME") or home / ".config")
+data = Path(os.getenv("XDG_DATA_HOME") or home / ".local/share")
+state = Path(os.getenv("XDG_STATE_HOME") or home / ".local/state") / "minime/deploy"
+units = cfg / "systemd/user"
+bin_dir = home / ".local/bin"
+classic = cfg / "fcitx5/conf/classicui.conf"
+kwin = cfg / "kwinrc"
+entry = data / "applications/org.fcitx.Fcitx5.Asahi.desktop"
+legacy = home / ".local/opt/minime-kylin"
+alias = units / "minime-engined.service"
+envfile = cfg / "plasma-workspace/env/99-fcitx-wayland.sh"
+auto = cfg / "autostart/org.fcitx.Fcitx5.desktop"
+env_text = """# KWin supplies native text input. Keep XIM for XWayland.
+case "${XDG_SESSION_TYPE:-}:${XDG_CURRENT_DESKTOP:-}:${XDG_SESSION_DESKTOP:-}" in
+    wayland:*KDE*|wayland:*[Pp]lasma*)
+        unset GTK_IM_MODULE QT_IM_MODULE
+        export QT_IM_MODULES='wayland;fcitx;ibus'
+        export XMODIFIERS=@im=fcitx
+        ;;
+esac
+"""
+hook = '''[ ! -r "${XDG_CONFIG_HOME:-$HOME/.config}/plasma-workspace/env/99-fcitx-wayland.sh" ] || . "${XDG_CONFIG_HOME:-$HOME/.config}/plasma-workspace/env/99-fcitx-wayland.sh"'''
+start = "# >>> MinIME Wayland >>>"
+end = "# <<< MinIME Wayland <<<"
+guard = """#!/bin/sh
+case "${XDG_SESSION_TYPE:-}:${XDG_CURRENT_DESKTOP:-}:${XDG_SESSION_DESKTOP:-}" in
+    wayland:*KDE*|wayland:*[Pp]lasma*) exit 0 ;;
+    *) exec /usr/bin/fcitx5 "$@" ;;
+esac
+"""
+
+
+def platform():
+    model = Path("/proc/device-tree/model")
+    name = model.read_text(errors="replace").lower() if model.exists() else ""
+    if (
+        "kirin" in name
+        or "qingyun" in name
+        or (units / "minime-kylin.service").is_file()
+    ):
+        return "kylin"
+    if "apple" in name or os.sysconf("SC_PAGE_SIZE") == 16384:
+        return "asahi"
+    return "direct" if os.sysconf("SC_PAGE_SIZE") == 4096 else "unknown"
+
+
+def desktop():
+    return os.getenv("XDG_SESSION_TYPE") == "wayland" and any(
+        s
+        in (
+            os.getenv("XDG_CURRENT_DESKTOP", "") + os.getenv("XDG_SESSION_DESKTOP", "")
+        ).lower()
+        for s in ("kde", "plasma")
+    )
+
+
+def read(p):
+    return p.read_text() if p.is_file() else ""
+
+
+def select(text, section, key, value):
+    lines = text.splitlines(keepends=True)
+    header = "[" + section + "]"
+    pos = next((i + 1 for i, l in enumerate(lines) if l.strip() == header), None)
+    if pos is None:
+        return text.rstrip() + "\n" + header + "\n" + key + "=" + value + "\n"
+    while pos < len(lines) and not lines[pos].strip().startswith("["):
+        if lines[pos].partition("=")[0].strip() == key:
+            lines.pop(pos)
+            break
+        pos += 1
+    if not lines[pos - 1].endswith("\n"):
+        lines[pos - 1] += "\n"
+    lines.insert(pos, key + "=" + value + "\n")
+    return "".join(lines)
+
+
+def signature(p):
+    if p.is_symlink():
+        return "link:" + os.readlink(p)
+    if p.is_file():
+        with p.open("rb") as f:
+            return (
+                hashlib.file_digest(f, "sha256").hexdigest()
+                + ":"
+                + oct(p.stat().st_mode & 0o777)
+            )
+    if p.exists():
+        raise ValueError(f"Not a file: {p}")
+    return None
+
+
+def atomic(p, content, mode):
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=p.parent) as tmp:
+        target = Path(tmp) / "file"
+        if mode == "link":
+            target.symlink_to(content)
+        else:
+            target.write_bytes(content)
+            target.chmod(mode)
+        target.replace(p)
+
+
+class Install:
+    def __init__(self):
+        self.path = state / str(time.time_ns())
+        self.files = {}
+
+    def put(self, p, content, mode=None):
+        if isinstance(content, str) and mode != "link":
+            content = content.encode()
+        if not p.is_absolute() or ".." in p.parts:
+            raise ValueError(f"Invalid destination: {p}")
+        if p.is_symlink() and mode != "link":
+            raise ValueError(f"Refusing to replace symlink: {p}")
+        mode = mode or (p.stat().st_mode & 0o777 if p.exists() else 0o600)
+        if mode == "link":
+            if p.is_symlink() and os.readlink(p) == str(content):
+                return
+            if p.exists() or p.is_symlink():
+                raise ValueError(f"Existing service or file: {p}")
+        elif (
+            p.exists()
+            and p.read_bytes() == content
+            and p.stat().st_mode & 0o777 == mode
+        ):
+            return
+        self.path.mkdir(exist_ok=True)
+        if str(p) not in self.files:
+            backup = self.path / str(len(self.files))
+            if signature(p) is not None:
+                shutil.copy2(p, backup, follow_symlinks=False)
+            self.files[str(p)] = [backup.name, None]
+        atomic(p, content, mode)
+        self.files[str(p)][1] = signature(p)
+        atomic(self.path / "files.json", json.dumps(self.files).encode(), 0o600)
+
+
+def rollback(path):
+    files = json.loads((path / "files.json").read_text())
+    for name, (key, installed) in reversed(files.items()):
+        p = Path(name)
+        old = path / key
+        if signature(p) == signature(old):
+            continue
+        if signature(p) != installed and signature(p) is not None:
+            conflict = path / (key + ".modified")
+            shutil.copy2(p, conflict, follow_symlinks=False)
+            print("Saved later edits:", p, "->", conflict)
+            if p == kwin or p.name in (
+                ".zprofile",
+                ".zshrc",
+                ".bash_profile",
+                ".bashrc",
+                ".bash_login",
+                ".profile",
+            ):
+                # Never overwrite other desktop settings or later shell edits.
+                if p == kwin:
+                    previous = input_method(read(old))
+                    if input_method(read(p)) == str(entry):
+                        text = select(read(p), "Wayland", "InputMethod", previous)
+                        if not previous:
+                            text = text.replace("\nInputMethod=\n", "\n")
+                        atomic(p, text.encode(), p.stat().st_mode & 0o777)
+                else:
+                    text = read(p).replace(start + "\n" + hook + "\n" + end + "\n", "")
+                    atomic(p, text.encode(), p.stat().st_mode & 0o777)
+                continue
+        if old.is_symlink():
+            atomic(p, os.readlink(old), "link")
+        elif old.exists():
+            atomic(p, old.read_bytes(), old.stat().st_mode & 0o777)
+        else:
+            p.unlink(missing_ok=True)
+    (path / "files.json").rename(path / "restored.json")
+    print("Restored", path)
+
+
+def input_method(text):
+    m = re.search(r"^\[Wayland\]\s*\n([^\[]*)", text, re.MULTILINE)
+    match = re.search(r"^InputMethod=(.*)$", m[1], re.MULTILINE) if m else None
+    return match[1] if match else ""
+
+
+def integrate(tx, kind):
+    current = input_method(read(kwin))
+    if not entry.is_file() and "FCITX_ADDON_DIRS=" not in read(Path(current)):
+        raise ValueError("Install the ARM64 host first")
+    if not (home / ".local/lib/fcitx5/libminime.so").is_file():
+        raise ValueError(
+            "Missing ARM64 plugin. Run install-host.sh with your artifacts."
+        )
+    tx.put(envfile, env_text)
+    for name in (".zprofile", ".zshrc", ".bash_profile", ".bashrc"):
+        p = home / name
+        if name == ".bashrc" and (home / ".bashrc.d" / envfile.name).is_symlink():
+            continue
+        if name == ".bash_profile" and not p.exists():
+            p = next(
+                (home / n for n in (".bash_login", ".profile") if (home / n).exists()),
+                p,
+            )
+        text = read(p)
+        if envfile.name not in text:
+            tx.put(p, text + "\n" + start + "\n" + hook + "\n" + end + "\n")
+    helper = home / ".local/libexec/fcitx5-session-start"
+    if not re.search(r"^Hidden=true$", read(auto), re.MULTILINE | re.IGNORECASE):
+        quoted = "".join(("\\" if c in '"`$\\' else "") + c for c in str(helper))
+        quoted = quoted.replace("\\", "\\\\").replace("%", "%%")
+        tx.put(helper, guard, 0o755)
+        tx.put(
+            auto,
+            '[Desktop Entry]\nType=Application\nName=Fcitx 5\nNoDisplay=true\nExec="'
+            + quoted
+            + '"\n',
+        )
+    if current and "fcitx" not in current.lower():
+        raise ValueError("Another virtual keyboard is selected: " + current)
+    if not (
+        current
+        and Path(current).is_file()
+        and "FCITX_ADDON_DIRS=" in read(Path(current))
+        and (kind != "kylin" or "fcitx5-l540-wayland" in read(Path(current)))
+    ):
+        tx.put(kwin, select(read(kwin), "Wayland", "InputMethod", str(entry)))
+    if kind == "kylin" and (units / "minime-kylin.service").is_file():
+        if not (
+            alias.is_symlink()
+            and alias.resolve() == (units / "minime-kylin.service").resolve()
+        ):
+            tx.put(alias, "minime-kylin.service", "link")
+        engine = legacy / "engine"
+        target = data / "minime/official/win/3.0.1.35"
+        if (engine / "libwxhld.dll").is_file() and not target.exists():
+            for item in engine.iterdir():
+                tx.put(target / item.name, str(item), "link")
+    profile = cfg / "fcitx5/profile"
+    text = read(profile)
+    if not text.strip():
+        tx.put(
+            profile,
+            "[Groups/0]\nName=Default\nDefault Layout=us\nDefaultIM=minime\n"
+            "\n[Groups/0/Items/0]\nName=keyboard-us\n\n[Groups/0/Items/1]\nName=minime\n"
+            "\n[GroupOrder]\n0=Default\n",
+        )
+    elif not re.search(r"^Name=minime$", text, re.MULTILINE):
+        if "[Groups/0]" not in text:
+            raise ValueError("Unrecognized Fcitx profile, preserving it")
+        index = (
+            max(
+                [-1]
+                + [
+                    int(i)
+                    for i in re.findall(
+                        r"^\[Groups/0/Items/(\d+)\]", text, re.MULTILINE
+                    )
+                ]
+            )
+            + 1
+        )
+        text = select(text, "Groups/0", "DefaultIM", "minime")
+        tx.put(profile, text.rstrip() + f"\n\n[Groups/0/Items/{index}]\nName=minime\n")
+    # Generate into a private staging tree so all modified files can be undone.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        staged = root / "config/fcitx5/conf/classicui.conf"
+        staged.parent.mkdir(parents=True)
+        staged.write_text(read(classic))
+        env = dict(
+            os.environ,
+            XDG_CONFIG_HOME=str(root / "config"),
+            XDG_DATA_HOME=str(root / "data"),
+            DBUS_SESSION_BUS_ADDRESS="unix:path=" + str(root / "no-bus"),
+            QT_QPA_PLATFORM="offscreen",
+        )
+        if (cfg / "breezerc").is_file():
+            shutil.copyfile(cfg / "breezerc", root / "config/breezerc")
+        # The staged helper has no session bus. Reload once after committing the files.
+        result = subprocess.run(
+            [bin_dir / "minime-appearance", "--install"],
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        if result.returncode:
+            raise ValueError(result.stderr.strip() or "Appearance setup failed")
+        for folder, dest in [("data", data), ("config", cfg)]:
+            for p in (root / folder).rglob("*"):
+                if p.is_file() and p.name not in (".lock", "breezerc"):
+                    tx.put(dest / p.relative_to(root / folder), p.read_bytes())
+    for name in ("minime-appearance.path", "minime-appearance.service"):
+        want = units / "graphical-session.target.wants" / name
+        if not (want.is_symlink() and want.resolve() == (units / name).resolve()):
+            tx.put(want, str(units / name), "link")
+
+
+def doctor(kind):
+    failures = []
+
+    def check(label, ok, detail=""):
+        print("OK" if ok else "CHECK", label, detail)
+        if not ok:
+            failures.append(label)
+
+    print("Platform:", kind, "page size:", os.sysconf("SC_PAGE_SIZE"))
+    plugin = home / ".local/lib/fcitx5/libminime.so"
+    addon = read(data / "fcitx5/addon/minime.conf")
+    version = re.search(r"^Version=(.+)$", addon, re.MULTILINE)
+    header = b""
+    if plugin.is_file():
+        with plugin.open("rb") as stream:
+            header = stream.read(20)
+    check(
+        "ARM64 plugin",
+        header[:6] == b"\x7fELF\x02\x01"
+        and header[18:20] == b"\xb7\0"
+        and bool(version),
+        version[1] if version else "missing",
+    )
+    check(
+        "MinIME in profile",
+        bool(re.search(r"^Name=minime$", read(cfg / "fcitx5/profile"), re.MULTILINE)),
+    )
+    check("Login hook", envfile.is_file() and envfile.name in read(home / ".zprofile"))
+    check("Appearance helper", os.access(bin_dir / "minime-appearance", os.X_OK))
+    check("Engine", alias.is_file() or (units / "minime-kylin.service").is_file())
+    launcher = input_method(read(kwin))
+    check("KWin launcher", "FCITX_ADDON_DIRS=" in read(Path(launcher)), launcher)
+    check(
+        "Autostart guard",
+        bool(re.search(r"^Hidden=true$", read(auto), re.MULTILINE | re.IGNORECASE))
+        or (
+            "fcitx5-session-start" in read(auto)
+            and (home / ".local/libexec/fcitx5-session-start").is_file()
+        ),
+    )
+    ini = configparser.ConfigParser(interpolation=None, strict=False)
+    ini.read_string("[General]\n" + read(classic))
+    panel = ini["General"]
+    check(
+        "Fractional scale",
+        panel.getboolean("EnableFractionalScale", False)
+        and panel.get("ForceWaylandDPI", "0") == "0",
+        panel.get("Font", ""),
+    )
+    for key in ("Theme", "DarkTheme"):
+        theme = panel.get(key, "").strip('"')
+        directory = data / "fcitx5/themes" / theme
+        check(
+            key,
+            theme.startswith("minime-rose-pine-")
+            and all(
+                (directory / f).is_file()
+                for f in ("theme.conf", "panel@2x.png", "selected@2x.png")
+            )
+            and "[SupportedScale]" in read(directory / "theme.conf"),
+            theme,
+        )
+    if desktop():
+        bad = []
+        pids = []
+        for proc in Path("/proc").glob("[0-9]*"):
+            try:
+                if proc.stat().st_uid != os.getuid():
+                    continue
+                name = (proc / "comm").read_text().strip()
+                if name == "fcitx5":
+                    pids.append(proc.name)
+                if name in ("plasmashell", "krunner", "startplasma-way") and any(
+                    v
+                    in (
+                        b"QT_IM_MODULE=fcitx",
+                        b"GTK_IM_MODULE=fcitx",
+                        b"QT_IM_MODULE=fcitx5",
+                        b"GTK_IM_MODULE=fcitx5",
+                    )
+                    for v in (proc / "environ").read_bytes().split(b"\0")
+                ):
+                    bad.append(name)
+            except OSError:
+                continue
+        check("One Fcitx process", len(pids) == 1, str(len(pids)))
+        if "startplasma-way" in bad:
+            print(
+                "INFO Original login environment still present. Sign out once to refresh it."
+            )
+            bad.remove("startplasma-way")
+        check("Native Wayland session", not bad, ",".join(bad))
+        if len(pids) == 1:
+            maps = read(Path("/proc") / pids[0] / "maps")
+            if "/minime.so" in maps or "/libminime.so" in maps:
+                check(
+                    "Running plugin",
+                    str(plugin) in maps and str(plugin) + " (deleted)" not in maps,
+                )
+            else:
+                print("INFO Plugin not yet loaded on demand")
+        for unit in ("minime-engined.service", "minime-appearance.path"):
+            check(
+                unit,
+                subprocess.run(
+                    ["systemctl", "--user", "is-active", "--quiet", unit], check=False
+                ).returncode
+                == 0,
+            )
+    else:
+        print("Offline checks only. Run again inside KDE Wayland for live diagnostics.")
+    return int(bool(failures))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "action",
+        choices=["doctor", "repair", "rollback", "uninstall", "platform", "apply"],
+    )
+    parser.add_argument(
+        "--platform", choices=["auto", "kylin", "direct", "asahi"], default="auto"
+    )
+    parser.add_argument("--manifest", type=Path)
+    parser.add_argument(
+        "--desktop", action="store_true", help="also configure KDE when staging offline"
+    )
+    args = parser.parse_args()
+    kind = platform() if args.platform == "auto" else args.platform
+    if args.action == "platform":
+        print(kind)
+        return 0
+    if args.action == "doctor":
+        return doctor(kind)
+    os.umask(0o077)
+    state.mkdir(parents=True, exist_ok=True)
+    with (state / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if args.action in ("rollback", "uninstall"):
+            for path in sorted(state.glob("[0-9]*/files.json"), reverse=True):
+                rollback(path.parent)
+                if args.action == "rollback":
+                    break
+        else:
+            tx = Install()
+            try:
+                if args.action == "apply":
+                    if not args.manifest:
+                        parser.error("missing manifest")
+                    fields = args.manifest.read_bytes().split(b"\0")
+                    for mode, src, dst in zip(fields[0::3], fields[1::3], fields[2::3]):
+                        tx.put(
+                            Path(os.fsdecode(dst)),
+                            Path(os.fsdecode(src)).read_bytes(),
+                            int(mode, 8),
+                        )
+                if args.action == "repair" or desktop() or args.desktop:
+                    integrate(tx, kind)
+            except BaseException:
+                if (tx.path / "files.json").exists():
+                    rollback(tx.path)
+                raise
+            print(f"{kind}: {len(tx.files)} changed files")
+    if desktop() and shutil.which("systemctl"):
+        if (
+            args.action in ("rollback", "uninstall")
+            and not (units / "minime-appearance.path").exists()
+        ):
+            subprocess.run(
+                ["systemctl", "--user", "stop", "minime-appearance.path"], check=False
+            )
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+        if args.action in ("apply", "repair"):
+            subprocess.run(
+                [
+                    "systemctl",
+                    "--user",
+                    "unset-environment",
+                    "GTK_IM_MODULE",
+                    "QT_IM_MODULE",
+                ],
+                check=False,
+            )
+            subprocess.run(
+                [
+                    "systemctl",
+                    "--user",
+                    "set-environment",
+                    "QT_IM_MODULES=wayland;fcitx;ibus",
+                    "XMODIFIERS=@im=fcitx",
+                ],
+                check=False,
+            )
+            subprocess.run(
+                ["systemctl", "--user", "start", "minime-appearance.path"], check=False
+            )
+            if shutil.which("busctl"):
+                subprocess.run(
+                    [
+                        "busctl",
+                        "--user",
+                        "--auto-start=no",
+                        "--timeout=3s",
+                        "call",
+                        "org.fcitx.Fcitx5",
+                        "/controller",
+                        "org.fcitx.Fcitx.Controller1",
+                        "ReloadAddonConfig",
+                        "s",
+                        "classicui",
+                    ],
+                    check=False,
+                )
+    print(
+        "Log in again to refresh all running applications. No compositor restart required."
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (OSError, ValueError, subprocess.SubprocessError, configparser.Error) as exc:
+        raise SystemExit(str(exc))

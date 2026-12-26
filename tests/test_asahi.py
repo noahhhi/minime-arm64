@@ -63,6 +63,19 @@ class InstallTest(unittest.TestCase):
         self.assertEqual((self.bundle / "minime-engined").read_bytes(), self.engine.read_bytes())
         self.assertEqual(len(list(self.unit.parent.iterdir())), 2)
 
+    def test_engine_rollback_and_uninstall(self):
+        self.unit.parent.mkdir(parents=True)
+        self.unit.write_text("old unit")
+        self.install()
+        first = self.engine.read_bytes()
+        self.engine.write_bytes(first + b"new")
+        self.install()
+        subprocess.run([ASAHI / "install.sh", "--rollback"], env=self.env, check=True, capture_output=True)
+        self.assertEqual((self.bundle / "minime-engined").read_bytes(), first)
+        subprocess.run([ASAHI / "install.sh", "--uninstall"], env=self.env, check=True, capture_output=True)
+        self.assertFalse(self.bundle.exists())
+        self.assertEqual(self.unit.read_text(), "old unit")
+
     def test_reject_wrong_architecture_and_missing_loader(self):
         self.install()
         original = (self.bundle / "minime-engined").read_bytes()
