@@ -1,0 +1,14 @@
+[Unit]
+Description=MinIME 输入法引擎 (Asahi muvm + FEX)
+After=graphical-session-pre.target
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/libexec/minime-asahi/run.sh
+Restart=on-failure
+RestartSec=3
+RestartPreventExitStatus=2
+UMask=0077
+
+[Install]
+WantedBy=graphical-session.target

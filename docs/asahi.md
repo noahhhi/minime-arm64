@@ -1,0 +1,129 @@
+# 在 Fedora Asahi Remix 上运行 MinIME
+
+在 ARM64 宿主机上运行 fcitx5、MinIME 插件和可选的 `minime-netd`。引擎仍使用
+x86_64 版 `minime-engined`，由 muvm 创建 4 KiB 页的客机，再由 FEX 运行。
+宿主机可以使用 Asahi 默认的 16 KiB 页。整句模型使用 CPU。
+
+## 准备运行环境
+
+- 宿主机需要可用的 KVM、`muvm`、`fex-emu`、Python 3.11 或更新版本、Bash 和 GNU coreutils。
+  在桌面会话中以普通用户运行，确保能访问 `/dev/kvm` 且已设置 `XDG_RUNTIME_DIR`。
+  脚本使用 `/usr/bin/muvm`、`/usr/bin/FEXInterpreter` 和 `/usr/bin/python3`。
+- 宿主机安装 fcitx5 和匹配的开发包。使用预编译的 ARM64 文件时只需要运行库。以下步骤覆盖拼音、设置和联网服务。离线语音服务单独安装。
+- 准备一份 **x86_64** 的 MinIME 引擎和一份独立的 Fedora x86_64 运行库目录。
+  已有旧版 Asahi 安装可直接使用下一节的路径。也可以从对应的 x86_64 RPM
+  提取 `usr/bin/minime-engined`，或在 x86_64 Linux 上运行 `make engined` 后取
+  `build/native/engined`。不要在 ARM64 宿主上直接安装 x86_64 RPM。
+- 运行库目录应包含 `usr/lib64/ld-linux-x86-64.so.2`，动态库放在 `usr/lib64/` 或
+  `lib64/` 下。可从 x86_64 的 `glibc`、`libgcc`、`libstdc++`、`jemalloc` 和
+  `vulkan-loader` RPM 中提取，保留相对符号链接。用 `readelf -d` 检查所选引擎的
+  `NEEDED` 依赖。安装脚本检查引擎和加载器的 ELF 架构，并复制整个运行库目录。
+  只传入专用的运行库目录，避免复制完整系统或用户数据。
+
+## 安装 ARM64 前端
+
+在 ARM64 构建环境的仓库根目录运行以下命令。构建依赖见[打包文档](packaging.md)。该目标跳过 x86-64 引擎，安装范围限于当前用户。
+
+```bash
+make asahi-host
+make install-asahi-host
+```
+
+也可以在其他机器交叉编译，把与本机 fcitx5 和 glibc 版本相容的 `libminime.so`、`minime-netd` 和 `minime-settings` 放进同一个目录。在 Asahi 宿主机执行以下命令，传入该目录。
+
+```bash
+make install-asahi-host ASAHI_ARTIFACTS="$HOME/build/minime-asahi"
+```
+
+安装器在复制前检查三个文件的 ELF 架构，保留已有配置和联网开关。Fedora 的系统插件路径默认是 `/usr/lib64/fcitx5`，其他路径可通过 `FCITX_SYSTEM_ADDONS` 指定。
+
+在 KDE Wayland 的「系统设置 → 键盘 → 虚拟键盘」选择 **Fcitx 5 (MinIME)**。该入口优先加载用户插件，保留系统插件目录，并让 KWin 管理输入法。避免再从自启动目录运行第二个 fcitx5。移除会话中全局强制设置的 `GTK_IM_MODULE` 和 `QT_IM_MODULE`，保留 `XMODIFIERS=@im=fcitx`。在 fcitx5 输入法列表中添加 MinIME。
+
+## 安装 x86-64 引擎
+
+在仓库根目录执行。已有其他路径的引擎和运行库时，替换下面两个参数。
+
+```bash
+scripts/asahi/install.sh \
+    --engine /usr/libexec/minime/minime-engined \
+    --rootfs /usr/libexec/minime/x86_64
+```
+
+脚本将启动器、引擎和运行库写入 `~/.local/libexec/minime-asahi/`，并将用户单元写入
+`${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/minime-engined.service`。同名用户单元的
+旧内容如果不同，会在旁边留下编号备份。用户单元优先于系统单元。再次安装会替换脚本管理的
+整个运行目录，请将自己的数据放在该目录之外。安装过程不会下载官方文件或操作服务。
+
+先安装 7z，再用下载工具获取[官方文件](packaging.md#官方文件minime-fetch)。已有系统目录中的旧引擎可以直接供离线拼音使用。联网服务还需要用户目录中的官方文件，即使旧版引擎已经能打字，也请执行这一步。已有下载包时可以运行 `minime-fetch --no-setup engine --from /path/to/WeTypeSetup_3.0.1.35_3.exe`。
+
+```bash
+scripts/minime-fetch --no-setup engine e2e
+```
+
+首次启动或更新后执行以下命令。已有正在运行的同名服务时，再执行
+`systemctl --user restart minime-engined.service` 以加载新启动器。
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now minime-engined.service
+```
+
+引擎优先读取 `${XDG_DATA_HOME:-$HOME/.local/share}/minime/official/win/3.0.1.35/`，
+缺少 `libwxhld.dll` 或 `BuildIn/` 时兼容旧版 `/usr/share/minime/engine/`。
+显式设置 `MINIME_ENGINE_DIR` 时只使用指定目录。需要自定义路径时，确保客机可用同一绝对
+路径访问，并让 fcitx5 和用户服务获得一致的环境变量。配置与词库继续使用宿主机的 XDG 目录。
+官方 DLL、词库和模型均由用户单独获取。
+
+## 桥接和联网
+
+每次运行都在宿主机的 `$XDG_RUNTIME_DIR` 下创建独立的 muvm 运行目录，客机也有独立的
+引擎运行目录。表中各 Unix socket 的路径分别相对于所在一侧的运行目录。
+
+| 连接方向 | 本地接口 | 客机发起的 VSOCK 连接 |
+| --- | --- | --- |
+| 宿主 fcitx5 → 客机引擎 | `minime/engine.sock` | 50199，预先连接 |
+| 宿主 netd → 客机引擎 | `minime/ctl.sock` | 50199，预先连接 |
+| 客机引擎 → 宿主 netd | `minime-netd-net.sock` | 50198，按需连接 |
+
+50199 上的首字节只用于选择引擎或控制通道。桥接程序原样转发业务数据，不监听 TCP 端口。
+宿主机的 `minime-netd.sock` 仍只用于本地控制。宿主机 netd 缺席时可以离线打字，
+netd 启动或重启后的新连接会重新查找它的 Unix socket。桥接程序不会自动开启联网。
+需要跨设备和云输入功能时，按[跨设备说明](cross-device.md)单独启用宿主机的 ARM64 服务。
+
+## 配对与缩放
+
+```bash
+systemctl --user enable --now minime-netd.service
+minime-settings --show-code
+```
+
+在「跨设备」开启联网，等显示「已连接」后，窗口会申请一次本机匹配码。手机端打开微信输入法的「跨设备粘贴和同步 → 关联我的其他设备」，输入六位码。过期可重新申请。按需选择剪贴板、图片和个人词库同步。申请匹配码本身不会更改同步开关。
+
+设置程序按屏幕的逻辑工作区选择窗口尺寸。小窗口会收窄侧栏并允许滚动。候选框由 fcitx5 绘制，在「经典用户界面」中启用分数缩放，保持 Wayland DPI 自动检测。避免把桌面的缩放倍数再次乘到字体大小上。
+
+## 验证和排错
+
+用以下命令检查实际生效的单元、启动日志和打字通道。等日志显示引擎开始监听后再测试。
+
+```bash
+systemctl --user show minime-engined.service -p FragmentPath -p ExecStart
+journalctl --user -u minime-engined.service -b -n 60
+python3 scripts/engined_test.py 'nihao' --unix "$XDG_RUNTIME_DIR/minime/engine.sock"
+```
+
+- 退出码 2 表示启动器找不到必需的程序或官方文件。修复后手动重启服务。
+- 提示 `socket already in use` 时，先检查是否有另一个引擎在运行，避免两个实例共用一份词库。
+- 可以通过 `systemctl --user edit minime-engined.service` 在 `[Service]` 段添加
+  `Environment=MINIME_E2E=0` 暂停整句推理，或用 `Environment=MINIME_E2E_THREADS=2`
+  限制推理线程数。保存后重启服务。
+
+开发测试执行 `make test-asahi`，设置程序测试执行 `cargo test --locked --manifest-path settings/Cargo.toml`。测试在临时目录中使用真实 Unix socket
+模拟 muvm 的 VSOCK 映射，不需要 KVM、官方文件或运行中的用户服务。实际的 FEX 转译及
+fcitx5 前端仍需在 Asahi 桌面会话中验证。
+
+## 回退
+
+先在 KDE 中切回系统提供的 Fcitx 5，随后停止并禁用当前用户的 `minime-engined.service`，移走上述用户单元和
+`~/.local/libexec/minime-asahi/`。如有旧用户单元的编号备份，可将其恢复为
+`minime-engined.service`。执行 `systemctl --user daemon-reload`，然后按需重新启用旧服务。
+保留 XDG 数据和配置目录即可继续使用原有词库与设置。

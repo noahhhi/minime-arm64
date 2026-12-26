@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=微信输入法同步码
+Name[en]=MinIME Pairing Code
+Comment=在本机显示微信输入法的六位跨设备匹配码
+Exec=minime-settings --show-code
+Icon=preferences-desktop-keyboard
+Terminal=false
+Categories=Settings;
+Keywords=微信;输入法;同步;配对;WeType;MinIME;

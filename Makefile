@@ -72,3 +72,13 @@ clean:
 	cd netd && $(CARGO) clean
 	cd settings && $(CARGO) clean
 	cd asrd && $(CARGO) clean
+
+# Asahi builds the user-facing components for ARM64. Build engined separately on x86_64.
+.PHONY: asahi-host install-asahi-host test-asahi
+asahi-host: addon netd settings
+
+install-asahi-host:
+	scripts/asahi/install-host.sh $(if $(ASAHI_ARTIFACTS),"$(ASAHI_ARTIFACTS)")
+
+test-asahi:
+	python3 -B -W error tests/test_asahi.py -v

@@ -43,6 +43,9 @@ jobs:
             asrd/target
           key: cargo-${{ matrix.distro }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: cargo-${{ matrix.distro }}-
+      - name: Test Asahi launcher and socket bridge
+        if: matrix.distro == 'fedora'
+        run: make test-asahi
       - name: Build
         run: make
       - name: Test (network protocol)

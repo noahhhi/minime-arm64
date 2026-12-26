@@ -21,8 +21,9 @@
 - **网络协议原生重写**：跨设备同步所需的网络栈（WebSocket、ECDH 握手、AES 加密、请求签名）由 Rust 从协议层重新实现。
 - **模型推理原生重写**：整句模型和离线语音只使用官方的模型文件，推理代码由本项目（C / Vulkan）和开源（Rust）实现。
 
-因此 MinIME 的延迟和内存占用都低于 Wine 方案（见[性能](#性能)），代价是**只支持 x86-64（amd64）平台**——
-引擎是 x86-64 机器码，装载器不做指令转译。
+在 x86-64 Linux 上，装载器直接运行官方引擎。这个分支还支持 [Asahi Linux ARM64](docs/asahi.md)。
+fcitx5 插件、设置和联网服务在 ARM64 宿主机上运行，只有 x86-64 引擎需要 muvm 和 FEX。
+下方的性能数据来自 x86-64，不能直接用于估计 ARM64 的开销。
 
 > 本项目与腾讯无关，仓库和软件包都不包含任何腾讯的程序、词库或模型。安装后由 `minime-fetch` 从腾讯官方地址
 > 下载安装包，校验后解包到用户本机。使用前请阅读[声明](#声明)。
@@ -123,7 +124,9 @@ flowchart TB
 
 ## 安装
 
-需要 x86-64 Linux、fcitx5 和 systemd。整个过程分四步：装软件包 → 把 fcitx5 设为输入法 → 下载官方文件 → 切换使用。
+**Apple Silicon / Asahi Linux** 请先阅读 [ARM64 安装与验证](docs/asahi.md)。设置窗口会按可用逻辑尺寸调整，在 KDE Wayland 下支持分数缩放。需要关联手机时，可在应用菜单选择「微信输入法同步码」，或运行 `minime-settings --show-code`。
+
+以下步骤适用于 x86-64 Linux、fcitx5 和 systemd。先安装软件包，再设置 fcitx5、下载官方文件并切换输入法。
 
 > **FreeBSD / GhostBSD（实验性）**：[`exp/bsd`](https://github.com/viewv/minime/tree/exp/bsd) 分支已提供 FreeBSD amd64 实验支持与预编译包，安装配置见 [`docs/bsd.md`](https://github.com/viewv/minime/blob/exp/bsd/docs/bsd.md)。
 
@@ -272,6 +275,7 @@ python3 scripts/engined_test.py "nihao <SEL:0>"       # 不经过 fcitx5，直�
 
 | 文档 | 内容 |
 |---|---|
+| [asahi](docs/asahi.md) | Apple Silicon 运行方式、ARM64 安装、匹配码和排错 |
 | [architecture](docs/architecture.md) | 整体架构、一次按键的路径、文件和目录 |
 | [engine](docs/engine.md) | 引擎的原生装载和性能 |
 | [input](docs/input.md) | 输入功能、按键和配置项 |

@@ -1,0 +1,8 @@
+#!/bin/sh
+# Executed in the 4 KiB guest, with the host's home directory mounted.
+set -eu
+bundle=${MINIME_ASAHI_BUNDLE:-$(dirname -- "$0")}
+export FEX_ROOTFS="$bundle/x86_64"
+exec /usr/bin/FEXInterpreter "$FEX_ROOTFS/usr/lib64/ld-linux-x86-64.so.2" \
+    --library-path "$FEX_ROOTFS/usr/lib64:$FEX_ROOTFS/lib64" \
+    "$bundle/minime-engined"

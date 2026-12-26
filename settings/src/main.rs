@@ -115,6 +115,8 @@ enum Page {
 
 enum Pairing {
     Idle,
+    /// --show-code：等用户开启联网、网络服务连上后再申请一次
+    WaitingForConnection,
     /// 本机出码，等对方输入
     ShowCode { code: String, until: Instant },
     /// 输入对方的匹配码（六格输入框），带上一次失败的原因
@@ -267,23 +269,29 @@ impl Settings {
             Some("models") => Page::Models,
             _ => Page::Input,
         };
-        // 第一次打开：官方引擎还没下载、引擎服务也没在跑（开发环境用仓库里的引擎，服务在跑，不打扰）；
-        // --welcome 强制打开（测试用）
-        let welcome = std::env::args().any(|a| a == "--welcome") || (!fetch::installed("engine") && !engine_running());
-        // --enter-code：直接打开“输入匹配码”（从托盘/命令行跳转用）
+        // 从托盘/命令行直接进入匹配码页面，不让首次下载引导盖住匹配码。
         let enter = std::env::args().any(|a| a == "--enter-code");
+        let show = !enter && std::env::args().any(|a| a == "--show-code");
+        let welcome = std::env::args().any(|a| a == "--welcome")
+            || (!enter && !show && !fetch::installed("engine") && !engine_running());
         if enter {
             otp.update(cx, |s, cx| s.focus(window, cx));
         }
         Settings {
-            page: if enter { Page::Devices } else { page },
+            page: if enter || show { Page::Devices } else { page },
             ui_font,
             ini,
             save_error: None,
             net,
             status,
             kick,
-            pairing: if enter { Pairing::EnterCode(None) } else { Pairing::Idle },
+            pairing: if enter {
+                Pairing::EnterCode(None)
+            } else if show {
+                Pairing::WaitingForConnection
+            } else {
+                Pairing::Idle
+            },
             pair_rx: None,
             pair_cancel: None,
             cmd_rx,
@@ -429,6 +437,12 @@ impl Settings {
             self.conf_mtime = cm;
             self.ini = conf::Ini::load();
             dirty = true;
+        }
+        if matches!(self.pairing, Pairing::WaitingForConnection)
+            && self.page == Page::Devices && !self.welcome
+            && self.net_enabled() && self.net["connected"] == true
+        {
+            self.start_pair(None, cx);
         }
         let dm = dict_mtimes();
         if dm != self.dict_mtime {
@@ -744,6 +758,7 @@ impl Settings {
         div()
             .id(id)
             .h(px(44.))
+            .flex_shrink_0()
             .px(px(14.))
             .rounded(px(10.))
             .flex()
@@ -763,11 +778,13 @@ impl Settings {
             }))
     }
 
-    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn sidebar(&self, width: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .w(px(232.))
+            .id("sidebar")
+            .w(width)
             .h_full()
             .flex_none()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap(px(6.))
@@ -785,6 +802,7 @@ impl Settings {
                     .gap(px(10.))
                     .px(px(8.))
                     .pb(px(18.))
+                    .flex_shrink_0()
                     .child(
                         div()
                             .size(px(32.))
@@ -1128,7 +1146,7 @@ impl Settings {
                     .py(px(22.))
                     .text_size(px(14.))
                     .text_color(rgb(TEXT2))
-                    .child("还没有关联设备。关联后，两边复制的内容会自动同步。"),
+                    .child("还没有关联设备。关联后可在下方选择要同步的内容。"),
             );
         }
         let n = peers.len();
@@ -1266,12 +1284,16 @@ impl Settings {
                     cx.notify();
                 }))))
                 .into_any_element(),
-            Pairing::Busy(msg) => div()
+            Pairing::WaitingForConnection | Pairing::Busy(_) => div()
                 .py(px(22.))
                 .flex()
                 .items_center()
                 .gap(px(12.))
-                .child(div().text_size(px(14.)).text_color(rgb(TEXT)).child(msg.clone()))
+                .child(div().flex_1().min_w(px(0.)).text_size(px(14.)).text_color(rgb(TEXT)).child(match &self.pairing {
+                    Pairing::Busy(msg) => msg.clone(),
+                    _ if self.net_enabled() => "网络连接后将显示本机匹配码".into(),
+                    _ => "请先打开「跨设备粘贴和同步」，联网后将显示本机匹配码".into(),
+                }))
                 .child(Button::new("pair-cancel2").label("取消").small().ghost().on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.cancel_pair();
                     cx.notify();
@@ -1352,10 +1374,13 @@ impl Settings {
                         .child("以下功能需联网后使用。打开后会以匿名设备身份连接微信输入法服务器，不需要登录微信。"),
                 )
             })
+            // 匹配码放在设备列表前，已有多台设备时也能直接看到。
+            .when((enabled && connected) || matches!(self.pairing, Pairing::WaitingForConnection), |d| {
+                d.child(section_title("关联新设备")).child(self.pair_card(cx))
+            })
             .when(enabled, |d| {
                 d.child(section_title("我的设备"))
                     .child(self.device_rows(cx))
-                    .when(connected, |d| d.child(section_title("关联新设备")).child(self.pair_card(cx)))
                     .when(connected, |d| d.child(section_title("换机助手")).child(self.migrate_card(cx)))
                     .child(section_title("同步内容"))
                     .child(
@@ -2736,6 +2761,10 @@ impl Render for Settings {
         // 和窗口边框（阴影、拖边改大小）。KDE 由 KWin 画（服务端装饰），这里什么都不加。
         let csd = matches!(window.window_decorations(), Decorations::Client { .. });
         let radii = gpui_kit::component::window_corner_radii(window, cx);
+        let insets = gpui_kit::component::window_paddings(window);
+        let width = window.viewport_size().width - insets.left - insets.right;
+        let sidebar_width = (width - px(640.)).clamp(px(156.), px(232.));
+        let gutter = if width < px(800.) { px(12.) } else { px(28.) };
         let (title, content) = match self.page {
             Page::Input => ("输入", self.page_input(cx)),
             Page::Devices => ("跨设备", self.page_devices(cx)),
@@ -2775,7 +2804,7 @@ impl Render for Settings {
                 div()
                     .absolute()
                     .bottom(px(22.))
-                    .left(px(232.))
+                    .left(sidebar_width)
                     .right_0()
                     .flex()
                     .justify_center()
@@ -2805,25 +2834,25 @@ impl Render for Settings {
             .rounded_bl(radii.bottom_left)
             .rounded_br(radii.bottom_right)
             .font_family(self.ui_font.clone())
-            .child(self.sidebar(cx))
+            .child(self.sidebar(sidebar_width, cx))
             .child(
                 div()
                     .id("content")
                     .flex_1()
                     .min_w(px(0.))
                     .h_full()
-                    .overflow_y_scroll()
-                    .px(px(28.))
+                    .overflow_scroll()
+                    .px(gutter)
                     .pt(px(22.))
                     .pb(px(if pill.is_some() { 96. } else { 28. }))
                     .child(div().pb(px(14.)).text_size(px(20.)).font_weight(FontWeight::MEDIUM).text_color(rgb(TEXT)).child(title))
                     .when_some(save_error, |d, e| d.child(div().pb(px(10.)).text_size(px(13.)).text_color(rgb(RED)).child(e)))
-                    .child(content.w_full()),
+                    .child(content.w_full().min_w(px(430.))),
             )
             .when_some(pill, |d, p| d.child(p))
             .when_some(toast, |d, (msg, ok, _)| {
                 d.child(
-                    div().absolute().bottom(px(toast_bottom)).left(px(232.)).right_0().flex().justify_center().child(
+                    div().absolute().bottom(px(toast_bottom)).left(sidebar_width).right_0().flex().justify_center().child(
                         div()
                             .px(px(16.))
                             .py(px(9.))
@@ -2856,6 +2885,17 @@ impl Render for Settings {
                 .child(body),
         )
     }
+}
+
+/// GPUI 已经处理缓冲区的缩放。这里用逻辑像素，给桌面面板和窗口装饰留出空间。
+fn settings_bounds(area: Option<Bounds<Pixels>>) -> Bounds<Pixels> {
+    let default_size = size(px(900.), px(660.));
+    let Some(area) = area else {
+        return Bounds::new(Default::default(), default_size);
+    };
+    let width = (area.size.width * 0.56).clamp(default_size.width, px(1080.)).min(area.size.width * 0.94);
+    let height = (area.size.height * 0.75).clamp(default_size.height, px(840.)).min(area.size.height * 0.86);
+    Bounds::centered_at(area.center(), size(width.floor(), height.floor()))
 }
 
 fn main() {
@@ -2892,7 +2932,13 @@ fn main() {
             }
         })
         .detach();
-        let bounds = Bounds::centered(None, size(px(900.), px(660.)), cx);
+        // Wayland 不指定主屏，窗口由合成器放置。按各屏都能容纳的尺寸启动。
+        let area = cx.primary_display().map(|d| d.visible_bounds()).or_else(|| {
+            cx.displays().into_iter().map(|d| d.visible_bounds()).reduce(|a, b| {
+                Bounds::new(a.origin, a.size.min(&b.size))
+            })
+        });
+        let bounds = settings_bounds(area);
         gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -2900,7 +2946,7 @@ fn main() {
                 app_id: Some("minime-settings".into()),
                 // 调试：MINIME_SETTINGS_CSD=1 要求客户端装饰（在 KDE 上也能看到 GNOME 下的标题栏）
                 window_decorations: std::env::var_os("MINIME_SETTINGS_CSD").map(|_| WindowDecorations::Client),
-                window_min_size: Some(size(px(760.), px(520.))),
+                window_min_size: Some(size(px(640.), px(400.)).min(&bounds.size)),
                 ..Default::default()
             },
             cx,
@@ -2909,4 +2955,22 @@ fn main() {
         .expect("open window");
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::{point, px, settings_bounds, size, Bounds};
+
+    #[test]
+    fn bounds_fit_the_logical_display() {
+        for (w, h) in [(600., 400.), (800., 600.), (1280., 720.), (2195., 1235.)] {
+            let area = Bounds::new(point(px(132.), px(24.)), size(px(w), px(h)));
+            let b = settings_bounds(Some(area));
+            assert!(b.origin.x >= area.origin.x && b.origin.y >= area.origin.y);
+            assert!(b.origin.x + b.size.width <= area.origin.x + area.size.width);
+            assert!(b.origin.y + b.size.height <= area.origin.y + area.size.height);
+            assert!(b.size.width <= px(1080.) && b.size.height <= px(840.));
+        }
+        assert_eq!(settings_bounds(None).size, size(px(900.), px(660.)));
+    }
 }

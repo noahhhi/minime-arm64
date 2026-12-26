@@ -681,11 +681,17 @@ public:
         clearState();
     }
 
-    // 官方引擎（minime-fetch 下载的）在不在：不在就是还没完成首次设置
+    // 首次设置检查兼容 minime-fetch 的用户目录和旧版 Asahi 系统安装。
     static bool officialEnginePresent() {
+        const auto hasEngine = [](const std::string &dir) {
+            return access((dir + "/libwxhld.dll").c_str(), R_OK) == 0 &&
+                   access((dir + "/BuildIn/").c_str(), X_OK) == 0;
+        };
+        if (const char *dir = getenv("MINIME_ENGINE_DIR"); dir && *dir)
+            return hasEngine(dir);
         const char *x = getenv("XDG_DATA_HOME"), *h = getenv("HOME");
         std::string base = x && *x ? std::string(x) : std::string(h ? h : "") + "/.local/share";
-        return access((base + "/minime/official/win/3.0.1.35/libwxhld.dll").c_str(), F_OK) == 0;
+        return hasEngine(base + "/minime/official/win/3.0.1.35") || hasEngine("/usr/share/minime/engine");
     }
 
     // 连不上引擎服务：在光标处提示原因（之前什么都不说，打的字母全被吞掉，看起来就是坏了）。
@@ -701,7 +707,7 @@ public:
                 fcitx::startProcess({"minime-settings", "--welcome"});
             }
         } else if (ic) {
-            showInfo(ic, "MinIME 引擎服务没有运行：在「MinIME 设置 → 关于」里重启");
+            showInfo(ic, "MinIME 引擎暂未就绪，请稍后重试");
         }
     }
     void deactivate(const fcitx::InputMethodEntry &, fcitx::InputContextEvent &event) override {
@@ -722,14 +728,17 @@ public:
     }
     // 失去焦点、应用要求重置时调用
     void reset(const fcitx::InputMethodEntry &, fcitx::InputContextEvent &event) override {
+        auto *ic = event.inputContext();
+        if (voiceActive() && voiceIc_.get() == ic) voiceCancel();   // 失焦：丢掉这次说话
+        if (holdArmed_ && holdIc_.get() == ic) disarmHold(false);
+        if (ic)
+            forgetContext(ic);      // 失焦、光标被挪走等：刚上屏的文字不再是光标前的内容
+        // 后台输入框发来的重置不能清空当前输入框的组合。
+        if (ic_ != ic) return;
         shiftAlone_ = false;
-        if (voiceActive() && voiceIc_.get() == event.inputContext()) voiceCancel();   // 失焦：丢掉这次说话
-        if (holdArmed_ && holdIc_.get() == event.inputContext()) disarmHold(false);
         if (isComposing()) resetEngine();
         clearState();
-        if (auto *ic = event.inputContext())
-            forgetContext(ic);      // 失焦、光标被挪走等：刚上屏的文字不再是光标前的内容
-        if (ic_ == event.inputContext()) updateUi();
+        updateUi();
     }
 
     void keyEvent(const fcitx::InputMethodEntry &, fcitx::KeyEvent &keyEvent) override {
