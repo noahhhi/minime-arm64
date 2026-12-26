@@ -117,6 +117,7 @@ systemctl --user enable --now minime-appearance.service minime-appearance.path
 - 浅色使用 Dawn，深色使用 Moon。候选面板与设置程序各自监听桌面门户，系统切换主题时自动更新。
 - 候选窗和右键菜单通过 KDE 的 QML 接口读取 Breeze 的 `Units.largeRadius` 和 `Units.smallRadius`，分别用于外框和选区。若当前桌面没有 Breeze 的实现模块，改用 Kirigami 的 `cornerRadius` 和 `smallSpacing`。关闭 Breeze 圆角后两者都用直角。
 - 两条圆弧共用圆心，选区距外框的距离取两者的半径差。默认大、小半径为 10 和 5 个逻辑像素，留白含 1 像素描边。Fcitx 在 175% 缩放时按屏幕像素对齐切片。候选窗与菜单的高亮图案分别按各自的 Pango 行高绘制，避免选区变高。
+- 候选词高亮图四周额外留出 2 个透明逻辑像素，让上下切片在 175% 下各占 6 个屏幕像素，消除圆角接缝处的拉伸。Fcitx 通过 `HighlightClickMargin` 扣除透明部分，点击区域和行距保持不变。右键菜单使用独立图片。
 - `minime-appearance --status` 可查看字号、圆角、留白和主题。系统样式与字号的变更由用户级 systemd 路径单元监控。
 - 若要停用同步，运行 `systemctl --user disable --now minime-appearance.path minime-appearance.service`，再在 fcitx5 经典界面中切回原有主题和字体。
 

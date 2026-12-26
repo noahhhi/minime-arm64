@@ -24,12 +24,29 @@ class AppearanceTest(unittest.TestCase):
                     self.assertEqual(cfg[panel + "/Background"]["Color"], colors[0])
                     self.assertEqual(cfg[panel + "/Highlight"]["Color"], colors[4])
                     for edge in ("Top", "Left", "Bottom", "Right"):
+                        click = cfg.getint(panel + "/Highlight/HighlightClickMargin", edge, fallback=0)
+                        self.assertEqual(click, 2 if panel == "InputPanel" else 0)
+                        visible = cfg[panel + "/Highlight/Margin"].getint(edge) - click
+                        self.assertEqual(visible, 1 if edge in ("Top", "Bottom") else 5)
                         inset = (cfg[panel + "/ContentMargin"].getint(edge)
                                  + cfg[panel + "/TextMargin"].getint(edge)
-                                 - cfg[panel + "/Highlight/Margin"].getint(edge)
-                                 - UI["SHADOW"])
+                                 - visible - UI["SHADOW"])
                         self.assertEqual(inset, 5)
-                    self.assertEqual(cfg[panel + "/Highlight/Margin"].getint('Top'), 1)
+
+    def test_fractional_highlight_slices(self):
+        cfg = configparser.ConfigParser()
+        cfg.read_string("[General]\n" + UI["theme"]("dawn", UI["concentric"](5, 10)))
+        margin = cfg["InputPanel/Highlight/Margin"]
+        # Fcitx paintTile floors outer edges and ceils inner edges on
+        # the leading side. Exercise all phases of the 7/4 pixel grid.
+        for offset in range(4):
+            for edge, pixels in (("Left", 13), ("Right", 13), ("Top", 6), ("Bottom", 6)):
+                width = margin.getint(edge)
+                start = offset if edge in ("Left", "Top") else -offset
+                actual = math.ceil((start + width) * 1.75) - math.floor(start * 1.75)
+                self.assertEqual(actual, pixels)
+                if edge in ("Top", "Bottom"):
+                    self.assertEqual(actual, width * 2)
 
     def test_font_changes_preserve_user_options(self):
         start = '# keep\nFont="Noto Sans CJK SC 11"\nMenuFont=Sans 12\nTheme=local\n[Other]\nFont=Mono 8\n'
@@ -78,7 +95,7 @@ class AppearanceTest(unittest.TestCase):
                     path = themes / (UI["PREFIX"] + name)
                     cfg = configparser.ConfigParser()
                     cfg.read_string("[General]\n" + (path / "theme.conf").read_text())
-                    for group, height in (("InputPanel", 26), ("Menu", 32)):
+                    for group, height in (("InputPanel", 30), ("Menu", 32)):
                         png = cfg[group + "/Highlight"]["Image"]
                         for suffix, scale in (("", 1), ("@2x", 2)):
                             image = path / png.replace(".png", suffix + ".png")
@@ -100,13 +117,19 @@ class AppearanceTest(unittest.TestCase):
                     with self.subTest(name=name, scale=scale, radius=small):
                         centre = (UI["SHADOW"] + large) * scale
                         for kind, inset, radius in (("panel", 0, large),
-                                                    ("selected", pad + 2, small)):
+                                                    ("selected", pad + 2 - UI["HIGHLIGHT_PAD"], small),
+                                                    ("menu-selected", pad + 2, small)):
                             png = UI["paint"](kind, scale, corners, palette, 24)
                             im = cairo.ImageSurface.create_from_png(io.BytesIO(png))
-                            if kind == "selected":
-                                self.assertEqual(im.get_height(), 26 * scale)
-                            else:
+                            if kind == "panel":
                                 self.assertGreater(im.get_width(), 2 * outer_slice * scale)
+                            else:
+                                rim = UI["HIGHLIGHT_PAD"] if kind == "selected" else 0
+                                self.assertEqual(im.get_height(), (26 + 2 * rim) * scale)
+                                xmid = im.get_width() // 2
+                                opaque = [y for y in range(im.get_height())
+                                          if im.get_data()[y * im.get_stride() + xmid * 4 + 3] >= 128]
+                                self.assertEqual(opaque, list(range(rim * scale, (26 + rim) * scale)))
                             # Both arcs must lie on circles with the same centre.
                             # Ignore subpixel coverage and the translucent shadow.
                             data = im.get_data()
@@ -119,7 +142,7 @@ class AppearanceTest(unittest.TestCase):
                                     if abs(delta) > .55:
                                         self.assertEqual(alpha >= 128, delta < 0)
                             if radius == 0:
-                                a = UI["SHADOW"] * scale if kind == "panel" else 0
+                                a = (UI["SHADOW"] if kind == "panel" else rim) * scale
                                 self.assertGreaterEqual(data[a * im.get_stride() + a * 4 + 3], 128)
 
 

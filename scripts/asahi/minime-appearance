@@ -22,6 +22,11 @@ THEMES = DATA / "fcitx5/themes"
 PREFIX = "minime-rose-pine-"
 SHADOW = 4
 FALLBACK_INSET = 4
+# The candidate texture extends beyond its visible and clickable rectangle.
+# At 175% Fcitx rounds the two-pixel @2x cap to either 2 or 3 screen pixels.
+# Padding it to 3 logical pixels makes that cap exactly 6 pixels at every
+# integer row position, so the first two rows of the arc are never stretched.
+HIGHLIGHT_PAD = 2
 DEFAULT_FONT = 12
 # Surface, border, text, secondary, selected, selected text, shadow.
 COLORS = {
@@ -123,8 +128,8 @@ def font_height(text, key="Font"):
 
 
 def geometry(corners):
-    # The same highlight margin controls both the nine-slice and hit area.
-    # Leave a two-pixel gap from each row edge, independent of font size.
+    # These are the visible margins. Keep the row and hit area independent
+    # of the transparent padding used for slicing the candidate texture.
     pad = SHADOW + corners.inset - 2
     return pad, max(5, math.ceil(corners.selection)), 1
 
@@ -141,10 +146,11 @@ def paint(kind, scale, corners, colors, height):
     surface, border, _, muted, primary, _, shade = colors
     _, x, y = geometry(corners)
     r = corners.panel
+    padding = HIGHLIGHT_PAD if kind == "selected" else 0
     if kind == "panel":
         size = max(32, 2 * panel_slice(corners) + 4)
-    elif kind == "selected":
-        size = max(height + 2 * y, 2 * x + 2)
+    elif kind in ("selected", "menu-selected"):
+        size = max(height + 2 * y, 2 * x + 2) + 2 * padding
     else:
         size = 18
     image = cairo.ImageSurface(cairo.FORMAT_ARGB32, size * scale, size * scale)
@@ -178,8 +184,10 @@ def paint(kind, scale, corners, colors, height):
         color(border)
         ctx.set_line_width(1)
         ctx.stroke()
-    elif kind == "selected":
-        box(0, min(corners.selection, size / 2))
+    elif kind in ("selected", "menu-selected"):
+        ctx.set_tolerance(.01)
+        ctx.set_antialias(cairo.ANTIALIAS_BEST)
+        box(padding, min(corners.selection, size / 2 - padding))
         color(primary)
         ctx.fill()
     else:
@@ -254,6 +262,9 @@ Image=next.png
 Color={border}
 """
     for group in ("InputPanel", "Menu"):
+        # Only InputPanel supports an independent click margin. The menu
+        # uses the full highlight rectangle for hit testing.
+        padding = HIGHLIGHT_PAD if group == "InputPanel" else 0
         content += f"""
 {margins(group + "/ContentMargin", pad, pad)}
 {margins(group + "/TextMargin", x + 2, y + 2)}
@@ -267,7 +278,9 @@ BorderColor={border}
 Image={"selected" if group == "InputPanel" else "menu-selected"}.png
 Color={primary}
 
-{margins(group + "/Highlight/Margin", x, y)}"""
+{margins(group + "/Highlight/Margin", x + padding, y + padding)}"""
+        if padding:
+            content += "\n" + margins(group + "/Highlight/HighlightClickMargin", padding, padding)
     return content
 
 
@@ -319,7 +332,7 @@ def refresh(corners, text):
         for kind in ("panel", "selected", "menu-selected", "prev", "next", "check"):
             line = menu_height if kind == "menu-selected" else height
             for scale, suffix in ((1, ""), (2, "@2x")):
-                png = paint(kind.removeprefix("menu-"), scale, corners, colors, line)
+                png = paint(kind, scale, corners, colors, line)
                 changed |= write(dest / f"{kind}{suffix}.png", png)
         changed |= write(dest / "theme.conf", theme(name, corners))
     # The settings app uses the control radius, not the enclosing surface.
@@ -335,7 +348,10 @@ def status():
     cfg.read_string("[General]\n" + (THEMES / (PREFIX + "dawn") / "theme.conf").read_text())
     pad = cfg["InputPanel/ContentMargin"]
     space = cfg["InputPanel/TextMargin"]
-    mark = cfg["InputPanel/Highlight/Margin"]
+    edges = ("Left", "Top", "Right", "Bottom")
+    mark = {k: cfg.getint("InputPanel/Highlight/Margin", k)
+               - cfg.getint("InputPanel/Highlight/HighlightClickMargin", k, fallback=0)
+            for k in edges}
     current = system_corners()
     print(json.dumps({
         "kdeRadius": current.selection,
@@ -343,9 +359,8 @@ def status():
         "popupRadius": cached_radius("panel-radius"),
         "selectionRadius": cached_radius(),
         "font": values.get("Font"),
-        "selectionHeight": font_height(text) + int(mark["Top"]) + int(mark["Bottom"]),
-        "insets": [int(pad[k]) + int(space[k]) - int(mark[k]) - SHADOW
-                   for k in ("Left", "Top", "Right", "Bottom")],
+        "selectionHeight": font_height(text) + mark["Top"] + mark["Bottom"],
+        "insets": [int(pad[k]) + int(space[k]) - mark[k] - SHADOW for k in edges],
         "theme": values.get("Theme"),
         "darkTheme": values.get("DarkTheme"),
         "followSystem": values.get("UseDarkTheme") == "True",
