@@ -13,20 +13,15 @@
   <img src="docs/images/demo.webp" width="760" alt="用 MinIME 打出「落霞与孤鹜齐飞，秋水共长天一色」">
 </p>
 
-微信输入法官方只提供 Windows、macOS 和移动端版本。在 Linux 上使用它，常见的做法是用 Wine 运行 Windows 版、
-在虚拟机里运行，或者通过 ARM 转译运行安卓版。MinIME 采用另一条路线：**尽可能把每个组件都做成 Linux 原生程序**。
+### ARM64 原生引擎 · 4 KiB 和 16 KiB 通用
 
-- **引擎原生装载**：本项目实现了一个 PE 装载器和精简的 Win32 兼容层，把官方 Windows x64 引擎（`libwxhld.dll`）
-  直接装进 Linux 进程运行。引擎的机器码原样执行，不经过 Wine、虚拟机或指令转译。
-- **网络协议原生重写**：跨设备同步所需的网络栈（WebSocket、ECDH 握手、AES 加密、请求签名）由 Rust 从协议层重新实现。
-- **模型推理原生重写**：整句模型和离线语音只使用官方的模型文件，推理代码由本项目（C / Vulkan）和开源（Rust）实现。
+本分支可以在 **Apple Silicon / Asahi Linux** 和 **麒麟 ARM64 Linux** 上运行同一份原生引擎。已在 M1（16 KiB 页）和麒麟 9006C（4 KiB 页）实机验证。已有 MinIME 用户请看 [构建、升级和回退](docs/arm64.md)。
 
-在 x86-64 Linux 上，装载器直接运行官方引擎。这个分支还支持 [Asahi Linux 和麒麟 ARM64 的安装、桌面自检与回滚](docs/asahi.md)。
-fcitx5 插件、设置和联网服务在 ARM64 宿主机上运行，只有 x86-64 引擎需要 muvm 和 FEX。
-下方的性能数据来自 x86-64，不能直接用于估计 ARM64 的开销。
+- ARM64 版在私有挂载和网络命名空间中使用 Bionic 加载微信输入法 Android 版的 `libwxhld.so`，打字无需 muvm、FEX 或 QEMU。继续使用 MinIME 的 Fcitx5 插件、设置、外观和联网服务。
+- x86-64 版用 PE 装载器和 Win32 兼容层运行 Windows 版 `libwxhld.dll`。原有 [muvm / FEX 兼容安装](docs/asahi.md) 可保留作回退。
+- 两个版本的内置词库和排序可能不同。下方原有性能数据来自 x86-64。macOS 的可选整句模型只在 x86-64 版启用，ARM64 的长句候选由 Android 引擎提供。
 
-> 本项目与腾讯无关，仓库和软件包都不包含任何腾讯的程序、词库或模型。安装后由 `minime-fetch` 从腾讯官方地址
-> 下载安装包，校验后解包到用户本机。使用前请阅读[声明](#声明)。
+> 仓库不含腾讯的程序、词库或模型。ARM64 私有构建脚本校验来源并提取官方文件，请勿公开上传构建目录。使用前请阅读[声明](#声明)。
 
 ## 功能
 
@@ -78,7 +73,9 @@ flowchart TB
     subgraph engined["minime-engined（C）"]
         direction TB
         loader["PE 装载器 + Win32 兼容层"] --> dll["官方引擎 libwxhld.dll<br/>（来自 Windows 安装包）"]
-        dll --> netcompat["网络兼容层<br/>（替代 ime_net.dll）"]
+        native["ARM64 · Bionic"] --> so["Android 引擎 libwxhld.so"]
+        so --> netcompat["MinIME 网络兼容层"]
+        dll --> netcompat
         e2e["整句模型推理（CPU / Vulkan）<br/>模型来自 macOS 安装包"]
     end
 
@@ -93,14 +90,14 @@ flowchart TB
     netd <-->|"WSS / HTTPS<br/>仅在开启联网后"| server
 
     classDef official fill:#fff4e5,stroke:#e8a33d,color:#5c3b00
-    class dll official
+    class dll,so official
 ```
 
-图中橙色的官方引擎是唯一运行的腾讯程序，其余组件都由本项目或开源实现；所有官方文件都在安装时从腾讯下载到本机。
+图中两种引擎按平台二选一。橙色为官方引擎，运行时还需对应平台的依赖库。
 
 | 组件 | 语言 | 作用 |
 |---|---|---|
-| `minime-engined` | C | 常驻的引擎服务。`loader/` 实现 PE 装载、重定位、导入解析和引擎用到的那部分 Win32 API（内存、文件、线程、同步、时间等），让官方 DLL 在 Linux 进程里直接运行；同时负责整句模型推理，以及把引擎的网络请求转交给 netd。 |
+| `minime-engined` | C | 常驻的引擎服务。ARM64 使用 Android C 接口，x86-64 的 `loader/` 实现 PE 装载、重定位、导入解析和引擎用到的那部分 Win32 API（内存、文件、线程、同步、时间等），让官方 DLL 在 Linux 进程里直接运行；同时负责整句模型推理，以及把引擎的网络请求转交给 netd。 |
 | `fcitx5-minime` | C++ | fcitx5 前端：把按键、光标前后的文字交给 engined，显示候选和预编辑；处理标点、中英文切换、长按说话等本地逻辑。 |
 | `minime-netd` | Rust | 从协议层重新实现的官方网络栈：设备关联、剪贴板、常用语、个人词库同步、换机助手、云输入。只在配置里开启联网后才会连接服务器，并按白名单放行引擎的请求。 |
 | `minime-asrd` | Rust | 离线语音识别服务，由 systemd socket 按需启动、空闲后自动退出；识别基于开源实现 [wechat-asr-gpu](https://github.com/Enter-tainer/wechat-asr-gpu)。 |
@@ -124,7 +121,7 @@ flowchart TB
 
 ## 安装
 
-**Apple Silicon / Asahi Linux** 请先阅读 [ARM64 安装与验证](docs/asahi.md)。设置窗口会按可用逻辑尺寸调整，在 KDE Wayland 下支持分数缩放。需要关联手机时，可在应用菜单选择「微信输入法同步码」，或运行 `minime-settings --show-code`。
+**Apple Silicon 和麒麟** 请先阅读 [ARM64 原生引擎](docs/arm64.md) 与 [桌面集成](docs/asahi.md#kde-wayland-与麒麟)。设置窗口会按可用逻辑尺寸调整，在 KDE Wayland 下支持分数缩放。需要关联手机时，可在应用菜单选择「微信输入法同步码」，或运行 `minime-settings --show-code`。
 
 以下步骤适用于 x86-64 Linux、fcitx5 和 systemd。先安装软件包，再设置 fcitx5、下载官方文件并切换输入法。
 
@@ -275,7 +272,8 @@ python3 scripts/engined_test.py "nihao <SEL:0>"       # 不经过 fcitx5，直�
 
 | 文档 | 内容 |
 |---|---|
-| [asahi](docs/asahi.md) | Apple Silicon 运行方式、ARM64 安装、匹配码和排错 |
+| [arm64](docs/arm64.md) | 4 KiB / 16 KiB 通用原生引擎、验证、迁移和回退 |
+| [asahi](docs/asahi.md) | Fcitx5 前端、兼容引擎、匹配码和排错 |
 | [architecture](docs/architecture.md) | 整体架构、一次按键的路径、文件和目录 |
 | [engine](docs/engine.md) | 引擎的原生装载和性能 |
 | [input](docs/input.md) | 输入功能、按键和配置项 |

@@ -345,6 +345,24 @@ def doctor(kind):
     check("Login hook", envfile.is_file() and envfile.name in read(home / ".zprofile"))
     check("Appearance helper", os.access(bin_dir / "minime-appearance", os.X_OK))
     check("Engine", alias.is_file() or (units / "minime-kylin.service").is_file())
+    native = alias.with_name(alias.resolve().name + ".d") / "96-minime-arm64.conf"
+    native_root = None
+    if native.is_file():
+        match = re.search(
+            r"^ExecStart=%h/(\.local/libexec/minime-native/[0-9a-f]{20})/minime-arm64 run$",
+            read(native),
+            re.MULTILINE,
+        )
+        native_root = home / match[1] if match else None
+        check(
+            "Native engine bundle",
+            native_root is not None
+            and all(
+                (native_root / f).is_file()
+                for f in ("minime-engined", "lib/libwxhld.so", "system/bin/linker64")
+            ),
+            native_root or "invalid drop-in",
+        )
     launcher = input_method(read(kwin))
     check("KWin launcher", "FCITX_ADDON_DIRS=" in read(Path(launcher)), launcher)
     check(
@@ -380,11 +398,16 @@ def doctor(kind):
     if desktop():
         bad = []
         pids = []
+        engines = []
         for proc in Path("/proc").glob("[0-9]*"):
             try:
                 if proc.stat().st_uid != os.getuid():
                     continue
                 name = (proc / "comm").read_text().strip()
+                if native_root and name == "minime-engined":
+                    so = native_root / "lib/libwxhld.so"
+                    if str(so) in (proc / "maps").read_text():
+                        engines.append(proc.name)
                 if name == "fcitx5":
                     pids.append(proc.name)
                 if name in ("plasmashell", "krunner", "startplasma-way") and any(
@@ -400,6 +423,13 @@ def doctor(kind):
                     bad.append(name)
             except OSError:
                 continue
+        if native_root:
+            check("Live ARM64 engine", len(engines) == 1, ", ".join(engines))
+            rt = Path(os.environ["XDG_RUNTIME_DIR"])
+            netd = rt / "minime-netd-net.sock"
+            link = rt / "minime/arm64-netd.sock"
+            if netd.is_socket():
+                check("Native netd socket", link.is_socket() and link.samefile(netd))
         check("One Fcitx process", len(pids) == 1, str(len(pids)))
         if "startplasma-way" in bad:
             print(

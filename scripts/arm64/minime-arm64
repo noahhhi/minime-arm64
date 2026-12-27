@@ -1,0 +1,306 @@
+#!/usr/bin/python3 -I
+"""Run the MinIME Android C API build in a private mount and network namespace."""
+
+import argparse
+import hashlib
+import os
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+HOME = Path.home()
+DATA = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share")
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config")
+
+
+def check_elf(path):
+    # Reject images whose segment alignment or file offsets require a 4K kernel.
+    with path.open("rb") as fp:
+        h = fp.read(64)
+        if len(h) != 64 or h[:6] != b"\x7fELF\x02\x01" or h[18:20] != b"\xb7\0":
+            raise ValueError(f"Not ARM64 ELF: {path}")
+        fp.seek(struct.unpack_from("<Q", h, 32)[0])
+        size, count = struct.unpack_from("<HH", h, 54)
+        if size != 56 or not 0 < count <= 256:
+            raise ValueError(f"Invalid program headers: {path}")
+        loads = 0
+        for _ in range(count):
+            kind, flags, offset, va, _, length, memsz, align = struct.unpack(
+                "<IIQQQQQQ", fp.read(56)
+            )
+            if kind != 1:
+                continue
+            if align < 16384 or align & (align - 1) or (va - offset) % 16384:
+                raise ValueError(f"Incompatible with 16 KiB pages: {path}")
+            if (
+                (flags & 3) == 3
+                or length > memsz
+                or offset + length > path.stat().st_size
+            ):
+                raise ValueError(f"Invalid load segment: {path}")
+            loads += 1
+        if not loads:
+            raise ValueError(f"No load segments: {path}")
+
+
+def verify(root):
+    required = {
+        "minime-engined",
+        "test-looper",
+        "minime-arm64",
+        "engined_test.py",
+        "lib/libandroid.so",
+        "lib/libwxhld.so",
+        "system/bin/linker64",
+        "system/lib64/libc.so",
+        "BuildIn/index.json",
+    }
+    listed = set()
+    for line in (root / "SHA256SUMS").read_text().splitlines():
+        digest, rel = line.split("  ./", 1)
+        if Path(rel).is_absolute() or ".." in Path(rel).parts or rel in listed:
+            raise ValueError("Bad manifest entry")
+        listed.add(rel)
+        path = root / rel
+        if path.resolve() != path or not path.is_file():
+            raise ValueError(f"Not a regular bundle file: {rel}")
+        with path.open("rb") as fp:
+            if hashlib.file_digest(fp, "sha256").hexdigest() != digest:
+                raise ValueError(f"Checksum mismatch: {rel}")
+        if rel.startswith(("system/", "lib/")) or rel in (
+            "minime-engined",
+            "test-looper",
+        ):
+            check_elf(path)
+    for path in root.rglob("*"):
+        if path.is_symlink() or (
+            not path.is_dir()
+            and path.name != "SHA256SUMS"
+            and str(path.relative_to(root)) not in listed
+        ):
+            raise ValueError(f"Unexpected entry: {path}")
+    if required - listed:
+        raise ValueError(f"Incomplete bundle: {required - listed}")
+    print(f"Verified {len(listed)} files, AArch64 4/16 KiB")
+
+
+def runtime():
+    rt = Path(os.environ["XDG_RUNTIME_DIR"])
+    if not rt.is_absolute() or rt.stat().st_uid != os.getuid():
+        raise ValueError("Invalid user runtime directory")
+    return rt
+
+
+def link_netd(rt):
+    # A hard link follows the host socket into the namespace without exposing
+    # the session bus, Wayland sockets, or other applications' runtime files.
+    src = rt / "minime-netd-net.sock"
+    directory = rt / "minime"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    dest = directory / "arm64-netd.sock"
+    if not src.is_socket():
+        return False
+    if src.is_symlink() or src.stat().st_uid != os.getuid():
+        raise ValueError("Unexpected netd socket owner")
+    # A crashed daemon may leave a socket inode behind. Its Type=simple
+    # ExecStartPost can run before the new listener has replaced that inode.
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(0.2)
+            client.connect(str(src))
+        if dest.is_socket() and dest.samefile(src):
+            return True
+    except (ConnectionRefusedError, FileNotFoundError, TimeoutError, BlockingIOError):
+        return False
+    with tempfile.TemporaryDirectory(dir=directory) as d:
+        tmp = Path(d) / "socket"
+        os.link(src, tmp)
+        tmp.replace(dest)
+    return src.is_socket() and dest.samefile(src)
+
+
+def command(root, rt, data, config, test=False):
+    if os.uname().machine != "aarch64" or os.sysconf("SC_PAGE_SIZE") not in (
+        4096,
+        16384,
+    ):
+        raise ValueError("Requires Linux ARM64 with 4 or 16 KiB pages")
+    if not shutil.which("bwrap"):
+        raise ValueError("Install bubblewrap first")
+    state = data / "minime"
+    conf = config / "fcitx5/conf"
+    args = [
+        "bwrap",
+        "--unshare-all",
+        "--die-with-parent",
+        "--new-session",
+        "--clearenv",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp",
+        "--chdir",
+        "/tmp",
+        "--ro-bind",
+        root,
+        root,
+        "--ro-bind",
+        root / "system",
+        "/system",
+        "--setenv",
+        "LD_LIBRARY_PATH",
+        f"{root}/lib:/system/lib64",
+        "--setenv",
+        "HOME",
+        "/tmp",
+        "--setenv",
+        "XDG_RUNTIME_DIR",
+        rt,
+        "--setenv",
+        "XDG_CONFIG_HOME",
+        config,
+        "--setenv",
+        "XDG_DATA_HOME",
+        data,
+        "--setenv",
+        "MINIME_ENGINE_DIR",
+        root,
+    ]
+    if test:
+        return args + [root / "test-looper"]
+    for p in (rt / "minime", state / "dicts", state / "userdata-android"):
+        p.mkdir(mode=0o700, parents=True, exist_ok=True)
+        args += ["--bind", p, p]
+    blocked = state / "blocked_words.txt"
+    if not blocked.exists():
+        blocked.touch(mode=0o600)
+    args += ["--bind", blocked, blocked]
+    for p in (conf, state / "net"):
+        p.mkdir(mode=0o700, parents=True, exist_ok=True)
+        args += ["--ro-bind", p, p]
+    # The transfer wizard needs a writable staging directory. Keep netd's
+    # device identity, regular account files and configuration read-only.
+    migration = state / "net/migration"
+    migration.mkdir(mode=0o700, exist_ok=True)
+    if migration.is_symlink():
+        raise ValueError("Unsupported symlink in migration path")
+    args += ["--bind", migration, migration]
+    # Old installations may refer to cell dictionaries from these locations.
+    for p in (
+        Path("/usr/share/minime/engine/BuildIn"),
+        HOME / ".local/opt/minime-kylin/engine/BuildIn",
+        DATA / "minime/official/win/3.0.1.35/BuildIn",
+    ):
+        if data == DATA and p.is_dir():
+            args += ["--ro-bind", p, p]
+    args += ["--symlink", "minime/arm64-netd.sock", rt / "minime-netd-net.sock"]
+    return args + [root / "minime-engined"]
+
+
+def ready(rt, seconds=10):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(1)
+                s.connect(str(rt / "minime/engine.sock"))
+                if (
+                    s.recv(8, socket.MSG_WAITALL)[4:] == b"PID:"
+                    and (rt / "minime/ctl.sock").is_socket()
+                ):
+                    return True
+        except OSError:
+            pass
+        time.sleep(0.1)
+    return False
+
+
+def probe(root):
+    verify(root)
+    with tempfile.TemporaryDirectory(dir=runtime(), prefix="mn-") as d:
+        rt = Path(d)
+        args = (root, rt, rt / "data", rt / "config")
+        subprocess.run(command(*args, test=True), check=True, timeout=10)
+        with subprocess.Popen(
+            command(*args), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        ) as proc:
+            try:
+                if not ready(rt):
+                    raise RuntimeError("Isolated Android engine did not start")
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        "-I",
+                        root / "engined_test.py",
+                        "nihao <WAIT:250> <SEL:0>",
+                        "--unix",
+                        rt / "minime/engine.sock",
+                    ],
+                    timeout=12,
+                    capture_output=True,
+                    check=True,
+                )
+                if "上屏 你好" not in result.stdout.decode("utf-8"):
+                    raise RuntimeError("No correct test commit")
+                print("Offline candidate selection and commit OK")
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "action", choices=("verify", "probe", "run", "link-netd", "ready")
+    )
+    action = parser.parse_args().action
+    os.umask(0o077)
+    if action == "verify":
+        verify(ROOT)
+    elif action == "probe":
+        probe(ROOT)
+    elif action == "ready":
+        if not ready(runtime()):
+            raise RuntimeError("MinIME sockets did not come up")
+    elif action == "link-netd":
+        for _ in range(40):
+            try:
+                if link_netd(runtime()):
+                    return
+            except FileNotFoundError:
+                pass
+            time.sleep(0.05)
+        raise RuntimeError("No netd socket")
+    else:
+        rt = runtime()
+        try:
+            link_netd(rt)
+        except FileNotFoundError:
+            pass  # The netd post-start hook will install its new socket.
+        cmd = command(ROOT, rt, DATA, CONFIG)
+        os.execvp(cmd[0], cmd)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (
+        OSError,
+        KeyError,
+        ValueError,
+        RuntimeError,
+        struct.error,
+        subprocess.SubprocessError,
+    ) as e:
+        sys.exit(f"minime-arm64: {e}")

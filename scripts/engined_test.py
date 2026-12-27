@@ -177,6 +177,8 @@ def bench(connect, baseline_path):
                 break
             except (EOFError, OSError):
                 time.sleep(0.1)
+        else:
+            raise ConnectionError("Engine unavailable after 50 attempts")
         c.send([f_varint(1, 3)])
         c.drain(0.1)
         for ch in w:
@@ -214,6 +216,7 @@ def main():
     args = sys.argv[1:]
     script = "nihao <SEL:0>"
     sock = None
+    unix_path = None
     baseline = None
     i = 0
     while i < len(args):
@@ -225,16 +228,20 @@ def main():
             i += 2
         elif args[i] == '--unix':
             sock = socket.socket(socket.AF_UNIX)
-            sock.connect(args[i + 1])
+            unix_path = args[i + 1]
+            sock.connect(unix_path)
             i += 2
         else:
             script = args[i]
             i += 1
     if sock is None:
         sock = socket.socket(socket.AF_UNIX)
-        sock.connect(os.path.join(os.environ.get('XDG_RUNTIME_DIR', '/tmp'), 'minime', 'engine.sock'))
+        unix_path = os.path.join(os.environ.get('XDG_RUNTIME_DIR', '/tmp'), 'minime', 'engine.sock')
+        sock.connect(unix_path)
     if baseline:
-        fam, addr = sock.family, sock.getpeername()
+        fam = sock.family
+        # The server may live in a separate mount namespace. Reuse the client path.
+        addr = unix_path if fam == socket.AF_UNIX else sock.getpeername()
         sock.close()
 
         def connect():

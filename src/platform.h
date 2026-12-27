@@ -81,12 +81,30 @@ static int plat_patch(void *addr, const void *bytes, size_t n)
 #include <time.h>
 #include <unistd.h>
 
+#ifdef __ANDROID__
+#include <dlfcn.h>
+#else
 #include "../loader/pe.h"
+#endif
 
 #define PLAT_SEP '/'
 #ifndef MAX_PATH
 #define MAX_PATH 4096
 #endif
+#ifdef __ANDROID__
+typedef void *plat_lib;
+static void plat_fix_sep(char *s) { (void)s; }
+static plat_lib plat_load_engine(const char *install_dir)
+{
+    char p[MAX_PATH];
+    snprintf(p, sizeof(p), "%s/lib/libwxhld.so", install_dir);
+    void *h = dlopen(p, RTLD_NOW | RTLD_LOCAL);
+    if (!h)
+        fprintf(stderr, "[engine] dlopen: %s\n", dlerror());
+    return h;
+}
+static void *plat_sym(plat_lib h, const char *n) { return dlsym(h, n); }
+#else
 typedef pe_module *plat_lib;
 
 static void plat_fix_sep(char *s) { (void)s; }
@@ -121,6 +139,7 @@ static plat_lib plat_load_engine(const char *install_dir)
 }
 static void *plat_sym(plat_lib h, const char *n) { return pe_export(h, n); }
 static uint8_t *plat_base(plat_lib h) { return h->base; }
+#endif
 static void plat_mkdir(const char *p) { mkdir(p, 0755); }
 static void plat_sleep_ms(int ms)
 {
@@ -182,6 +201,7 @@ static void plat_event_wait(plat_event e, int ms)
     pthread_mutex_unlock(&e->mu);
 }
 
+#ifndef __ANDROID__
 static int plat_patch(void *addr, const void *bytes, size_t n)
 {
     uintptr_t a = (uintptr_t)addr & ~4095UL;
@@ -192,6 +212,7 @@ static int plat_patch(void *addr, const void *bytes, size_t n)
     mprotect((void *)a, len, PROT_READ | PROT_EXEC);
     return 0;
 }
+#endif
 #endif
 
 #endif

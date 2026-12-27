@@ -6,7 +6,7 @@ MinIME 由几个独立的进程组成。打字只经过 fcitx5 插件和引擎�
 ```
 应用程序 ⇄ fcitx5 ⇄ fcitx5-minime（插件）
                         │  Unix socket
-                        ├──────────────► minime-engined ── 官方引擎（PE 装载）、整句模型
+                        ├──────────────► minime-engined ── 官方引擎（ARM64 ELF 或 x64 PE）
                         │                     │  Unix socket（引擎的网络请求）
                         │                     ▼
                         │                minime-netd ── WSS / HTTPS ──► 微信输入法服务器
@@ -20,7 +20,7 @@ MinIME 由几个独立的进程组成。打字只经过 fcitx5 插件和引擎�
 | 组件 | 语言 | 职责 |
 |---|---|---|
 | `fcitx5-minime` | C++ | fcitx5 插件。收按键、显示预编辑和候选、选词上屏；标点、中英文切换、自动加空格、长按说话等前端逻辑也在这里。拼音和词库的处理都交给引擎服务。 |
-| `minime-engined` | C | 引擎服务，systemd 用户服务，常驻。用自己的 PE 装载器在 Linux 进程里运行官方引擎（见 [engine](engine.md)），负责会话、候选、整句模型推理（见 [whole-sentence](whole-sentence.md)），并把引擎发出的网络请求转交给 netd。 |
+| `minime-engined` | C | 引擎服务，systemd 用户服务，常驻。[ARM64 版](arm64.md) 使用 Bionic 和 Android C API，[x86-64 版](engine.md) 使用 PE 装载器并可加载额外的[整句模型](whole-sentence.md)。两者共用会话、候选和 netd 通道。 |
 | `minime-netd` | Rust | 网络服务。从协议层重新实现了官方网络栈，提供跨设备功能（见 [cross-device](cross-device.md)）。不开联网时不连接任何服务器。 |
 | `minime-asrd` | Rust | 离线语音识别服务，由 systemd socket 按需启动，空闲后自动退出（见 [voice](voice.md)）。 |
 | `minime-settings` | Rust（GPUI） | 图形设置程序。 |

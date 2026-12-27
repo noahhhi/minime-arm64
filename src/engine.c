@@ -241,10 +241,10 @@ int wx_engine_open(const char *install_dir, const char *work_dir_in)
 
     plat_lib h = plat_load_engine(install_dir);
     if (!h) {
-        fprintf(stderr, "[engine] 装载 %s/libwxhld.dll 失败\n", install_dir);
+        fprintf(stderr, "[engine] 装载 %s 中的引擎失败\n", install_dir);
         return -1;
     }
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__ANDROID__)
     if (getenv("MINIME_TFLITE_TRACE")) {
         __attribute__((weak)) void tflite_trace_install(pe_module *eng);
         if (tflite_trace_install)
@@ -294,9 +294,14 @@ int wx_engine_open(const char *install_dir, const char *work_dir_in)
     }
 
     static char uin[] = "0";
+#ifdef __ANDROID__
+    static char app_ver[] = "3.5.4";
+    static char sys_ver[] = "16";
+#else
     static char app_ver[] = "3.0.1.35";
-    static char device_name[] = "wetype-linux";
     static char sys_ver[] = "10.0.26244";
+#endif
+    static char device_name[] = "wetype-linux";
     /* 必须带 logger.appender，否则引擎第一次写结构化日志就空指针崩溃（见 api.md） */
     static char debug_cfg[] = "{\"logger\":{\"appender\":{\"type\":\"capi\"}}}";
     WximeInitInfo init;
@@ -308,7 +313,13 @@ int wx_engine_open(const char *install_dir, const char *work_dir_in)
     init.uin = uin;
     init.uin_len = (int32_t)strlen(uin);
     init.log_level = g_log_engine ? 0 : 4;
+#ifdef __ANDROID__
+    init.platform = WXIME_PLATFORM_ANDROID;
+    init.wevis_cpu_score = 1.0f;
+    init.wevis_gpu_score = 1.0f;
+#else
     init.platform = WXIME_PLATFORM_WINDOWS;
+#endif
     init.app_ver = app_ver;
     init.app_ver_len = (int32_t)strlen(app_ver);
     init.device_name = device_name;

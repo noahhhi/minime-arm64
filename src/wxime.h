@@ -23,7 +23,7 @@
 
 /* 引擎是 Windows x64 代码：所有和它互相调用的函数指针都必须是 Windows 调用约定。
  * mingw 下这就是默认约定；Linux 原生装载时要显式标 ms_abi。 */
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__ANDROID__)
 #define WXIME_CALL
 #else
 #define WXIME_CALL __attribute__((ms_abi))
@@ -304,7 +304,12 @@ typedef struct WximeAbExpt {
     const WximeAbItem *items; int32_t count; int32_t _pad;
 } WximeAbExpt;
 typedef struct WximeAbParam { const WximeAbExpt *expts; int32_t count; int32_t _pad; } WximeAbParam;
+/* The two-word struct travels in x0 and x1 on AArch64, indirectly on Win64. */
+#ifdef __ANDROID__
+typedef void (*pfn_wxime_reset_cli_ab_test_info)(WximeAbParam param);
+#else
 typedef void (WXIME_CALL *pfn_wxime_reset_cli_ab_test_info)(const WximeAbParam *param);
+#endif
 
 /* 同步组信息（个人词库/常用语同步的开关和版本），按指针传。 */
 typedef struct WximeGroupSyncInfo {

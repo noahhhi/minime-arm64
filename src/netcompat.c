@@ -34,7 +34,9 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifndef __ANDROID__
 #include "../loader/pe.h"
+#endif
 #include "wxime.h"
 #include "netcompat.h"
 
@@ -156,7 +158,9 @@ static int take_pending(int32_t task, void **user, task_cb *cb, int *cos)
 static void *reader_main(void *arg)
 {
     (void)arg;
+#ifndef __ANDROID__
     pe_thread_attach();                   /* 回调进引擎前必须有 TEB */
+#endif
     for (;;) {
         /* 初始化回调 */
         pthread_mutex_lock(&g_nc.mu);
@@ -358,6 +362,16 @@ int32_t netcompat_cos(int upload, const char *url, int url_len, const char *path
     return task;
 }
 
+#ifdef __ANDROID__
+/* The Android library imports the same network API through ELF. Keep netd
+ * as the only network client, including its privacy and sync preferences. */
+#define NET_EXPORT(name) extern __typeof__(nc_##name) name __attribute__((alias("nc_" #name)))
+NET_EXPORT(create_net_api_context);
+NET_EXPORT(destroy_net_api_context);
+NET_EXPORT(net_initialize);
+NET_EXPORT(net_start_task_with_option);
+void netcompat_install(void) {}
+#else
 static WXIME_CALL int32_t nc_ws_task(void *a, void *b, void *c, void *d, void *e, void *f, void *g, void *h)
 {
     NCLOG("net_start_custom_host_ws_task_with_auth（暂不支持）\n");
@@ -383,3 +397,4 @@ void netcompat_install(void)
 {
     pe_register_host_dll("ime_net.dll", lookup);
 }
+#endif

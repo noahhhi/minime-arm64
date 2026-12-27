@@ -73,7 +73,7 @@ clean:
 	cd settings && $(CARGO) clean
 	cd asrd && $(CARGO) clean
 
-# Asahi builds the user-facing components for ARM64. Build engined separately on x86_64.
+# The ARM64 host and the optional native Android engine have separate toolchains.
 .PHONY: asahi-host install-asahi-host test-asahi
 asahi-host: addon netd settings
 
@@ -84,3 +84,5 @@ test-asahi:
 	python3 -B -W error tests/test_asahi.py -v
 	python3 -B -W error tests/test_appearance.py -v
 	python3 -B -W error tests/test_desktop.py -v
+	python3 -IB -W error tests/test_arm64_fetch.py -v
+	python3 -IB -W error tests/test_arm64_native.py -v

@@ -84,15 +84,18 @@ enum { MORE_BATCH = 100 };
 
 /* e2e 设置 */
 static E2EModel *g_e2e;
-static int g_e2e_beam = 4, g_e2e_ms = 300, g_e2e_min = 4, g_e2e_pos = -1;
+static int g_e2e_pos = -1;
+#ifndef __ANDROID__
+static int g_e2e_beam = 4, g_e2e_ms = 300, g_e2e_min = 4;
 static float g_e2e_ptop = 0.3f, g_e2e_margin = 3.0f;
 /* 简拼结果抢第一的条件：每个字母的平均分数不低于 -g_e2e_jp_per（正常简拼 ≤ 1.1/字母，
  * 错拼被当成简拼硬拼成怪句时 ≥ 2/字母，例如 zhonguo → 中偶你过 -15.3/7） */
 static float g_e2e_jp_per = 1.5f;
 static int g_e2e_jp = 1, g_e2e_min_jp = 2;
+static float g_e2e_jp_pen = 1.0f;
+#endif
 static int g_e2e_learn = 1;     /* 选中 e2e 结果后让引擎学习 */
 static int g_e2e_user = 1;      /* 前端配置里的"整句候选"开关 */
-static float g_e2e_jp_pen = 1.0f;
 static const char E2E_ID[] = "\x01minime-e2e";      /* e2e 候选的 id，选词时据此识别 */
 static const char HOT_ID[] = "\x01minime-hot";      /* 常用语候选的 id */
 static const char FUNC_ID[] = "\x01minime-fn";      /* 展开后的日期/时间候选的 id */
@@ -378,7 +381,11 @@ static void ab_apply(void)
         it[i] = (WximeAbItem){ keys[i], (int32_t)strlen(keys[i]), 0, vals[i], (int32_t)strlen(vals[i]), 0 };
     ex = (WximeAbExpt){ 1, 0, it, n, 0 };
     WximeAbParam ab = { &ex, 1, 0 };
+#ifdef __ANDROID__
+    wx.reset_ab(ab);
+#else
     wx.reset_ab(&ab);
+#endif
     fprintf(stderr, "[engined] AB 参数：服务端 %d 项%s + 云等待上限 %d ms\n", from_file,
             from_file ? "" : "（没有 ab_engine.tsv）", ms);
 }
@@ -1226,6 +1233,10 @@ static void cc_conv(void *od, const char *in, char *out, size_t cap)
         g_cc.free_(r);
 }
 
+#ifdef __ANDROID__
+/* The optional macOS model uses an x86 AVX backend. Android supplies its own candidates. */
+static void e2e_post(Conn *c) { (void)c; }
+#else
 static void *e2e_main(void *arg)
 {
     (void)arg;
@@ -1378,6 +1389,8 @@ static void e2e_post(Conn *c)
     }
     pthread_mutex_unlock(&g_job.mu);
 }
+
+#endif
 
 static void on_pending(Conn *c, WximePendingNode *head)
 {
@@ -2107,8 +2120,7 @@ static void data_path(char *out, size_t n, const char *rel)
 int main(int argc, char **argv)
 {
     if (argc == 2 || argc > 3 || (argc > 1 && argv[1][0] == '-')) {
-        fprintf(stderr, "用法: %s [<引擎目录(含 libwxhld.dll 和 BuildIn)> <工作目录>]\n"
-                        "不带参数时用 minime-fetch 下载的引擎（~/.local/share/minime/official/win/…）\n", argv[0]);
+        fprintf(stderr, "用法: %s [<引擎目录> <工作目录>]\n", argv[0]);
         return 1;
     }
     g_debug = getenv("MINIME_DEBUG") ? atoi(getenv("MINIME_DEBUG")) : 0;
@@ -2116,13 +2128,19 @@ int main(int argc, char **argv)
         g_max_cands = atoi(getenv("MINIME_MAX_CANDS"));
     signal(SIGPIPE, SIG_IGN);
     setvbuf(stderr, NULL, _IOLBF, 0);
+#ifndef __ANDROID__
     migrate_legacy();                         /* 要在打开引擎（读工作目录、词库配置）之前 */
 
+#endif
     static char engine_dir[1024], work_dir[1024];
     if (argc == 3) {
         snprintf(engine_dir, sizeof(engine_dir), "%s", argv[1]);
         snprintf(work_dir, sizeof(work_dir), "%s", argv[2]);
     } else {
+#ifdef __ANDROID__
+        snprintf(engine_dir, sizeof(engine_dir), "%s", getenv("MINIME_ENGINE_DIR") ?: "/app");
+        data_path(work_dir, sizeof(work_dir), "userdata-android");
+#else
         if (getenv("MINIME_ENGINE_DIR"))
             snprintf(engine_dir, sizeof(engine_dir), "%s", getenv("MINIME_ENGINE_DIR"));
         else
@@ -2134,6 +2152,7 @@ int main(int argc, char **argv)
             fprintf(stderr, "[engined] 没有找到官方引擎（%s）。先运行 minime-fetch 从腾讯官方下载\n", dll);
             return 2;
         }
+#endif
         char ud[1100];
         data_path(ud, sizeof(ud), "");
         mkdir(ud, 0700);
@@ -2149,6 +2168,7 @@ int main(int argc, char **argv)
     dict_sync_setup();
     dict_sync_poll();
 
+#ifndef __ANDROID__
     if (!getenv("MINIME_E2E") || atoi(getenv("MINIME_E2E")) != 0) {
         char dir[1024], model[1100], mpd[1100], err[256];
         char fetched[1024], probe[1100];
@@ -2204,6 +2224,7 @@ int main(int argc, char **argv)
         }
     }
 
+#endif
     char upath[300];
     int ufd = listen_unix(upath, sizeof(upath));
     int port = getenv("MINIME_TCP_PORT") ? atoi(getenv("MINIME_TCP_PORT")) : 0;

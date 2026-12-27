@@ -1,6 +1,8 @@
-# 在 Fedora Asahi Remix 上运行 MinIME
+# ARM64 桌面集成与兼容引擎
 
-在 ARM64 宿主机上运行 fcitx5、MinIME 插件和可选的 `minime-netd`。引擎仍使用
+已有 MinIME 安装可以直接升级到 [ARM64 原生引擎](arm64.md)。M1 和麒麟共用一份引擎构建。以下 muvm、FEX 和 x86-64 运行库要求仅适用于兼容引擎。原生版启用后，请先按原生版文档回退，再卸载兼容引擎。
+
+在 ARM64 宿主机上运行 fcitx5、MinIME 插件和可选的 `minime-netd`。Asahi 兼容引擎使用
 x86_64 版 `minime-engined`，由 muvm 创建 4 KiB 页的客机，再由 FEX 运行。
 宿主机可以使用 Asahi 默认的 16 KiB 页。整句模型使用 CPU。
 
