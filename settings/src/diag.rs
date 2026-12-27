@@ -115,7 +115,7 @@ fn scrub(s: &str) -> String {
     out
 }
 
-pub fn collect(services: &[(&str, String)]) -> String {
+pub fn collect(services: &[(&str, String)], native: Option<&fetch::NativeEngine>) -> String {
     let mut s = String::new();
     let mut line = |k: &str, v: String| s.push_str(&format!("- {k}：{v}\n"));
     line("MinIME", env!("CARGO_PKG_VERSION").into());
@@ -136,7 +136,13 @@ pub fn collect(services: &[(&str, String)]) -> String {
         s.push_str(&format!("- {k}\n"));
     }
     s.push_str("\n官方文件：\n");
-    for (id, name, ..) in fetch::ITEMS.iter() {
+    if let Some(engine) = native {
+        let state = if engine.complete { "已部署" } else { "文件不完整" };
+        s.push_str(&format!("- {}：{}（{}）\n", engine.label, state, engine.root.display()));
+        let network = if fetch::installed("network") { "已下载" } else { "未下载" };
+        s.push_str(&format!("- 联网资源（Windows 包）：{network}\n"));
+    }
+    for (id, name, ..) in fetch::ITEMS.iter().filter(|(id, ..)| native.is_none() || *id == "voice") {
         let (ok, other) = fetch::ready(id);
         let st = match (ok, other) {
             (true, Some(d)) => format!("就绪（{}）", d.display()),
@@ -151,6 +157,9 @@ pub fn collect(services: &[(&str, String)]) -> String {
     }
     s.push_str("\n设置（minime.conf）：\n");
     for l in settings_conf() {
+        if native.is_some() && l.starts_with("WholeSentence=") {
+            continue;
+        }
         s.push_str(&format!("- {l}\n"));
     }
     s.push_str("\n<details><summary>最近的服务日志</summary>\n\n```\n");

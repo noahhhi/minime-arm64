@@ -39,7 +39,16 @@ make install-asahi-host ASAHI_ARTIFACTS="$HOME/build/minime-asahi"
 
 安装器在复制前检查三个文件的 ELF 架构，保留已有配置和联网开关。Fedora 的系统插件路径默认是 `/usr/lib64/fcitx5`，其他路径可通过 `FCITX_SYSTEM_ADDONS` 指定。
 
-## KDE Wayland 与麒麟
+## Niri 和 KDE Wayland
+
+在 Niri 会话中，安装器检查 Fcitx5 的启动方式和插件路径，保留已有的 Niri 规则、KWin 设置及输入法顺序。首次创建的列表只有 MinIME，物理键盘使用 US 布局。离线准备 Niri 环境时，可以显式指定桌面。
+
+```bash
+XDG_CURRENT_DESKTOP=niri scripts/asahi/install-host.sh --desktop "$HOME/build/minime-asahi"
+~/.local/bin/minime-desktop doctor --desktop niri
+```
+
+在图形会话中直接运行 `~/.local/bin/minime-desktop doctor` 可以检查当前桌面。安装或修复了会话环境后，重新登录使整个会话生效。
 
 在 KDE Wayland 会话中安装前端时，安装器会配置 KWin 虚拟键盘、Fcitx 输入法列表和 Rosé Pine 明暗主题，并防止重复启动 Fcitx。登录脚本会清除强制指定的 GTK 和 Qt 输入法模块，保留 XWayland 的 XIM。已经运行的应用可能仍继承旧环境，保存工作后重新登录一次即可。通过 SSH 部署到 KDE 时可显式指定桌面集成。
 
@@ -118,7 +127,7 @@ minime-settings --show-code
 
 ## 候选窗和菜单
 
-在 Fedora KDE 上运行过 `make install-asahi-host` 后，可以单独启用 Rosé Pine 弹窗。该操作会设置当前用户的 fcitx5 经典界面主题，对使用它的其他输入法也生效。切换前可备份已有的 `~/.config/fcitx5/conf/classicui.conf`。
+在 Fedora 的 Niri 或 KDE 会话中运行过 `make install-asahi-host` 后，可以单独启用 Rosé Pine 弹窗。该操作会设置当前用户的 fcitx5 经典界面主题，对使用它的其他输入法也生效。切换前可备份已有的 `~/.config/fcitx5/conf/classicui.conf`。
 
 ```bash
 sudo dnf install python3-pyside6 kf6-kirigami python3-cairo python3-gobject-base pango
@@ -127,12 +136,14 @@ systemctl --user daemon-reload
 systemctl --user enable --now minime-appearance.service minime-appearance.path
 ```
 
-桌面如果已经提供 Qt 6 的 `qml-qt6` 或 `qml6`，可以省去 PySide6。外观脚本会在离屏环境读取同一组 KDE 尺寸。
+Niri 读取用户目录或 `/etc/niri/config.kdl` 的全局 `window-rule`。支持单值 `geometry-corner-radius`，忽略应用特例，不展开 include。未找到时外框和选区半径默认为 10 和 5 个逻辑像素。修改自定义 `NIRI_CONFIG` 路径下的配置后，可手动运行 `minime-appearance` 刷新。Niri 不依赖 KDE 的 QML 模块。
+
+KDE 桌面如果已经提供 Qt 6 的 `qml-qt6` 或 `qml6`，可以省去 PySide6。外观脚本会在离屏环境读取同一组 KDE 尺寸。
 
 「MinIME 设置 → 输入 → 候选窗字号」可以选择 10–18 磅，同时影响候选词、状态提示和候选词右键菜单。也可以执行 `minime-appearance --font-size 12`。桌面缩放继续由 Wayland 管理。175% 下不需要再强制 168 DPI。
 
 - 浅色使用 Dawn，深色使用 Moon。候选面板与设置程序各自监听桌面门户，系统切换主题时自动更新。
-- 候选窗和右键菜单通过 KDE 的 QML 接口读取 Breeze 的 `Units.largeRadius` 和 `Units.smallRadius`，分别用于外框和选区。若当前桌面没有 Breeze 的实现模块，改用 Kirigami 的 `cornerRadius` 和 `smallSpacing`。关闭 Breeze 圆角后两者都用直角。
+- 在 KDE 下，候选窗和右键菜单通过 QML 接口读取 Breeze 的 `Units.largeRadius` 和 `Units.smallRadius`，分别用于外框和选区。若当前桌面没有 Breeze 的实现模块，改用 Kirigami 的 `cornerRadius` 和 `smallSpacing`。关闭 Breeze 圆角后两者都用直角。
 - 两条圆弧共用圆心，选区距外框的距离取两者的半径差。默认大、小半径为 10 和 5 个逻辑像素，留白含 1 像素描边。Fcitx 在 175% 缩放时按屏幕像素对齐切片。候选窗与菜单的高亮图案分别按各自的 Pango 行高绘制，避免选区变高。
 - 候选词高亮图四周额外留出 2 个透明逻辑像素，让上下切片在 175% 下各占 6 个屏幕像素，消除圆角接缝处的拉伸。Fcitx 通过 `HighlightClickMargin` 扣除透明部分，点击区域和行距保持不变。右键菜单使用独立图片。
 - Firefox 等 GTK 3 程序在强制指定 `GTK_IM_MODULE=fcitx` 时可能自行绘制候选窗。主题将高清资源选项写入 `[SupportedScale]` 分组，兼容 GTK 的配置解析器。KDE Wayland 会话建议由 KWin 接管输入，以便共用分数缩放和深浅色切换。

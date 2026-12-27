@@ -7,7 +7,7 @@ Version:        0.2.3
 Release:        1%{?dist}
 Summary:        Native Linux fcitx5 input method running the WeType engine
 License:        MPL-2.0
-URL:            https://github.com/viewv/minime
+URL:            https://github.com/noahhhi/minime-arm64
 Source0:        %{name}-%{version}.tar.gz
 ExclusiveArch:  x86_64
 
@@ -47,7 +47,7 @@ MinIME 已安装。接下来以普通用户身份（不要用 sudo）：
   2. 打开「MinIME 设置」（应用菜单里，或运行 minime-settings），按引导从腾讯官方下载引擎等文件，
      下载完会自动启动引擎服务、把 MinIME 加进 fcitx5（也可以在终端运行 minime-fetch，效果一样）；
   3. 按 Ctrl+Space 切换到 MinIME。
-详见 https://github.com/viewv/minime#安装
+详见 https://github.com/noahhhi/minime-arm64#安装
 MSG
 else
   echo "MinIME 已更新：运行 minime-fetch setup（或在「MinIME 设置 → 模型」里点「重新配置」）重启引擎服务，再重新登录或重启 fcitx5 生效"

@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""User-level KDE integration and reversible ARM64 installs."""
+"""User-level Plasma and niri integration and reversible ARM64 installs."""
 
 import argparse
 import configparser
@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -27,6 +28,9 @@ legacy = home / ".local/opt/minime-kylin"
 alias = units / "minime-engined.service"
 envfile = cfg / "plasma-workspace/env/99-fcitx-wayland.sh"
 auto = cfg / "autostart/org.fcitx.Fcitx5.desktop"
+helper = home / ".local/libexec/fcitx5-session-start"
+niri_env = units / "niri.service.d/90-minime.conf"
+local_addons = home / ".local/lib/fcitx5"
 env_text = """# KWin supplies native text input. Keep XIM for XWayland.
 case "${XDG_SESSION_TYPE:-}:${XDG_CURRENT_DESKTOP:-}:${XDG_SESSION_DESKTOP:-}" in
     wayland:*KDE*|wayland:*[Pp]lasma*)
@@ -62,13 +66,18 @@ def platform():
 
 
 def desktop():
-    return os.getenv("XDG_SESSION_TYPE") == "wayland" and any(
-        s
-        in (
-            os.getenv("XDG_CURRENT_DESKTOP", "") + os.getenv("XDG_SESSION_DESKTOP", "")
-        ).lower()
-        for s in ("kde", "plasma")
-    )
+    """XDG_CURRENT_DESKTOP can contain a colon-separated list, e.g. niri:GNOME."""
+    names = {
+        name.lower()
+        for key in ("XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP", "DESKTOP_SESSION")
+        for name in os.getenv(key, "").split(":")
+        if name
+    }
+    if "niri" in names or (not names and os.getenv("NIRI_SOCKET")):
+        return "niri"
+    if any(name == "kde" or name.startswith("plasma") for name in names):
+        return "kde"
+    return "other" if names else None
 
 
 def read(p):
@@ -201,14 +210,104 @@ def input_method(text):
     return match[1] if match else ""
 
 
-def integrate(tx, kind):
+def system_addons():
+    """Recover the installation's plugin path on later repairs, including multiarch."""
+    for line in read(entry).splitlines():
+        if line.startswith("Exec="):
+            for arg in shlex.split(line[5:].replace("\\\\", "\\").replace("%%", "%")):
+                prefix = f"FCITX_ADDON_DIRS={local_addons}:"
+                if arg.startswith(prefix):
+                    return arg[len(prefix) :]
+    return os.getenv("FCITX_SYSTEM_ADDONS") or "/usr/lib64/fcitx5"
+
+
+def niri_starts_fcitx():
+    # A user-requested compositor launch must not race XDG autostart.
+    config = Path(os.environ.get("NIRI_CONFIG") or cfg / "niri/config.kdl")
+    return bool(
+        re.search(
+            r"""^[ \t]*spawn(?:-sh)?-at-startup\b[^\n]*[/\s"']fcitx5(?=["'\s;]|$)""",
+            read(config),
+            re.MULTILINE,
+        )
+        or any(
+            (units / (unit + ".wants/fcitx5.service")).is_file()
+            for unit in ("graphical-session.target", "default.target", "niri.service")
+        )
+    )
+
+
+def niri_environment():
+    # Scope these to niri and the applications it spawns. Do not edit config.kdl
+    # or propagate the compositor's settings to other users of the systemd bus.
+    path = system_addons().replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+    if "\n" in path or "\r" in path:
+        raise ValueError("Invalid Fcitx plugin directory")
+    return (
+        "[Service]\n"
+        f'Environment="FCITX_ADDON_DIRS=%h/.local/lib/fcitx5:{path}"\n'
+        'Environment="QT_IM_MODULES=wayland;fcitx;ibus" "XMODIFIERS=@im=fcitx"\n'
+        "UnsetEnvironment=GTK_IM_MODULE QT_IM_MODULE\n"
+    )
+
+
+def existing_niri_environment():
+    # Some niri setups already export the plugin path to both the compositor
+    # and systemd's XDG autostart jobs. Leave these drop-ins in charge.
+    for path in niri_env.parent.glob("*.conf"):
+        if path == niri_env:
+            continue
+        lines = read(path).replace("%h", str(home)).splitlines()
+        addon = f"FCITX_ADDON_DIRS={local_addons}:"
+        if (
+            any(line.startswith("Environment=") and addon in line for line in lines)
+            and any(
+                line.startswith("ExecStartPre=")
+                and " set-environment " in line
+                and addon in line
+                for line in lines
+            )
+            and any(
+                line.startswith("UnsetEnvironment=")
+                and "GTK_IM_MODULE" in line
+                and "QT_IM_MODULE" in line
+                for line in lines
+            )
+        ):
+            return path
+    return None
+
+
+def session_guard():
+    if not niri_env.is_file() and not existing_niri_environment():
+        return guard
+    # XDG autostart is launched by systemd, not directly by the compositor.
+    action = (
+        "exit 0"
+        if niri_starts_fcitx()
+        else (
+            'if command -v pgrep >/dev/null && pgrep -u "$(id -u)" -x fcitx5 >/dev/null; then exit 0; fi\n'
+            "        unset GTK_IM_MODULE QT_IM_MODULE\n"
+            f'        export FCITX_ADDON_DIRS="$HOME/.local/lib/fcitx5":{shlex.quote(system_addons())}\n'
+            '        exec /usr/bin/fcitx5 "$@"'
+        )
+    )
+    return (
+        "#!/bin/sh\n# MinIME session launcher\n"
+        'session=":${XDG_CURRENT_DESKTOP:-}:${XDG_SESSION_DESKTOP:-}:${DESKTOP_SESSION:-}:"\n'
+        'if [ "$session" = :::: ] && [ -n "${NIRI_SOCKET:-}" ]; then session=:niri:; fi\n'
+        'case "${XDG_SESSION_TYPE:-}$session" in\n'
+        "    wayland:[Nn][Ii][Rr][Ii]:*|wayland:*:[Nn][Ii][Rr][Ii]:*)\n"
+        f"        {action}\n"
+        "        ;;\n"
+        "esac\n" + guard.removeprefix("#!/bin/sh\n")
+    )
+
+
+def integrate_plasma(tx, kind):
     current = input_method(read(kwin))
     if not entry.is_file() and "FCITX_ADDON_DIRS=" not in read(Path(current)):
         raise ValueError("Install the ARM64 host first")
-    if not (home / ".local/lib/fcitx5/libminime.so").is_file():
-        raise ValueError(
-            "Missing ARM64 plugin. Run install-host.sh with your artifacts."
-        )
     tx.put(envfile, env_text)
     for name in (".zprofile", ".zshrc", ".bash_profile", ".bashrc"):
         p = home / name
@@ -222,17 +321,6 @@ def integrate(tx, kind):
         text = read(p)
         if envfile.name not in text:
             tx.put(p, text + "\n" + start + "\n" + hook + "\n" + end + "\n")
-    helper = home / ".local/libexec/fcitx5-session-start"
-    if not re.search(r"^Hidden=true$", read(auto), re.MULTILINE | re.IGNORECASE):
-        quoted = "".join(("\\" if c in '"`$\\' else "") + c for c in str(helper))
-        quoted = quoted.replace("\\", "\\\\").replace("%", "%%")
-        tx.put(helper, guard, 0o755)
-        tx.put(
-            auto,
-            '[Desktop Entry]\nType=Application\nName=Fcitx 5\nNoDisplay=true\nExec="'
-            + quoted
-            + '"\n',
-        )
     if current and "fcitx" not in current.lower():
         raise ValueError("Another virtual keyboard is selected: " + current)
     if not (
@@ -242,6 +330,39 @@ def integrate(tx, kind):
         and (kind != "kylin" or "fcitx5-l540-wayland" in read(Path(current)))
     ):
         tx.put(kwin, select(read(kwin), "Wayland", "InputMethod", str(entry)))
+
+
+def integrate(tx, kind, session):
+    if not (local_addons / "libminime.so").is_file():
+        raise ValueError(
+            "Missing ARM64 plugin. Run install-host.sh with your artifacts."
+        )
+    if session == "niri":
+        if niri_env.exists() or not existing_niri_environment():
+            tx.put(niri_env, niri_environment())
+    elif session == "kde":
+        integrate_plasma(tx, kind)
+    else:
+        raise ValueError("Choose --desktop kde or --desktop niri for offline setup")
+    previous = read(auto)
+    owned = "fcitx5-session-start" in previous
+    stock = re.search(r"^Exec=(?:/usr/bin/)?fcitx5(?: -d)?$", previous, re.MULTILINE)
+    disabled = re.search(r"^Hidden=true$", previous, re.MULTILINE | re.IGNORECASE)
+    if not disabled and (not previous or owned or stock):
+        quoted = "".join(("\\" if c in '"`$\\' else "") + c for c in str(helper))
+        quoted = quoted.replace("\\", "\\\\").replace("%", "%%")
+        tx.put(helper, session_guard(), 0o755)
+        if stock:
+            tx.put(auto, select(previous, "Desktop Entry", "Exec", '"' + quoted + '"'))
+        elif not previous:
+            tx.put(
+                auto,
+                '[Desktop Entry]\nType=Application\nName=Fcitx 5\nNoDisplay=true\nExec="'
+                + quoted
+                + '"\n',
+            )
+    elif not disabled:
+        print("INFO Keeping custom Fcitx launcher:", auto)
     if kind == "kylin" and (units / "minime-kylin.service").is_file():
         if not (
             alias.is_symlink()
@@ -259,7 +380,7 @@ def integrate(tx, kind):
         tx.put(
             profile,
             "[Groups/0]\nName=Default\nDefault Layout=us\nDefaultIM=minime\n"
-            "\n[Groups/0/Items/0]\nName=keyboard-us\n\n[Groups/0/Items/1]\nName=minime\n"
+            "\n[Groups/0/Items/0]\nName=minime\nLayout=\n"
             "\n[GroupOrder]\n0=Default\n",
         )
     elif not re.search(r"^Name=minime$", text, re.MULTILINE):
@@ -277,7 +398,8 @@ def integrate(tx, kind):
             )
             + 1
         )
-        text = select(text, "Groups/0", "DefaultIM", "minime")
+        if session == "kde":
+            text = select(text, "Groups/0", "DefaultIM", "minime")
         tx.put(profile, text.rstrip() + f"\n\n[Groups/0/Items/{index}]\nName=minime\n")
     # Generate into a private staging tree so all modified files can be undone.
     with tempfile.TemporaryDirectory() as tmp:
@@ -315,7 +437,7 @@ def integrate(tx, kind):
             tx.put(want, str(units / name), "link")
 
 
-def doctor(kind):
+def doctor(kind, session, live):
     failures = []
 
     def check(label, ok, detail=""):
@@ -323,7 +445,9 @@ def doctor(kind):
         if not ok:
             failures.append(label)
 
-    print("Platform:", kind, "page size:", os.sysconf("SC_PAGE_SIZE"))
+    print(
+        "Platform:", kind, "page size:", os.sysconf("SC_PAGE_SIZE"), "desktop:", session
+    )
     plugin = home / ".local/lib/fcitx5/libminime.so"
     addon = read(data / "fcitx5/addon/minime.conf")
     version = re.search(r"^Version=(.+)$", addon, re.MULTILINE)
@@ -342,7 +466,19 @@ def doctor(kind):
         "MinIME in profile",
         bool(re.search(r"^Name=minime$", read(cfg / "fcitx5/profile"), re.MULTILINE)),
     )
-    check("Login hook", envfile.is_file() and envfile.name in read(home / ".zprofile"))
+    external_niri = (
+        session == "niri" and not niri_env.exists() and existing_niri_environment()
+    )
+    if session == "niri":
+        check(
+            "Niri session environment",
+            external_niri or read(niri_env) == niri_environment(),
+            external_niri or niri_env,
+        )
+    elif session == "kde":
+        check(
+            "Login hook", envfile.is_file() and envfile.name in read(home / ".zprofile")
+        )
     check("Appearance helper", os.access(bin_dir / "minime-appearance", os.X_OK))
     check("Engine", alias.is_file() or (units / "minime-kylin.service").is_file())
     native = alias.with_name(alias.resolve().name + ".d") / "96-minime-arm64.conf"
@@ -363,16 +499,31 @@ def doctor(kind):
             ),
             native_root or "invalid drop-in",
         )
-    launcher = input_method(read(kwin))
-    check("KWin launcher", "FCITX_ADDON_DIRS=" in read(Path(launcher)), launcher)
-    check(
-        "Autostart guard",
-        bool(re.search(r"^Hidden=true$", read(auto), re.MULTILINE | re.IGNORECASE))
-        or (
-            "fcitx5-session-start" in read(auto)
-            and (home / ".local/libexec/fcitx5-session-start").is_file()
-        ),
-    )
+    if session == "kde":
+        launcher = input_method(read(kwin))
+        check("KWin launcher", "FCITX_ADDON_DIRS=" in read(Path(launcher)), launcher)
+    if session in ("kde", "niri"):
+        hidden = bool(
+            re.search(r"^Hidden=true$", read(auto), re.MULTILINE | re.IGNORECASE)
+        )
+        check(
+            "Autostart guard",
+            (hidden and (session == "kde" or niri_starts_fcitx()))
+            or (
+                not hidden
+                and "fcitx5-session-start" in read(auto)
+                and os.access(helper, os.X_OK)
+                and (
+                    session == "kde"
+                    or read(helper) == session_guard()
+                    or (
+                        external_niri
+                        and read(helper) == guard
+                        and not niri_starts_fcitx()
+                    )
+                )
+            ),
+        )
     ini = configparser.ConfigParser(interpolation=None, strict=False)
     ini.read_string("[General]\n" + read(classic))
     panel = ini["General"]
@@ -395,10 +546,15 @@ def doctor(kind):
             and "[SupportedScale]" in read(directory / "theme.conf"),
             theme,
         )
-    if desktop():
+    if live:
         bad = []
         pids = []
         engines = []
+        clients = (
+            ("niri", "fcitx5")
+            if session == "niri"
+            else ("plasmashell", "krunner", "startplasma-way")
+        )
         for proc in Path("/proc").glob("[0-9]*"):
             try:
                 if proc.stat().st_uid != os.getuid():
@@ -410,7 +566,7 @@ def doctor(kind):
                         engines.append(proc.name)
                 if name == "fcitx5":
                     pids.append(proc.name)
-                if name in ("plasmashell", "krunner", "startplasma-way") and any(
+                if name in clients and any(
                     v
                     in (
                         b"QT_IM_MODULE=fcitx",
@@ -425,7 +581,7 @@ def doctor(kind):
                 continue
         if native_root:
             check("Live ARM64 engine", len(engines) == 1, ", ".join(engines))
-            rt = Path(os.environ["XDG_RUNTIME_DIR"])
+            rt = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
             netd = rt / "minime-netd-net.sock"
             link = rt / "minime/arm64-netd.sock"
             if netd.is_socket():
@@ -446,6 +602,17 @@ def doctor(kind):
                 )
             else:
                 print("INFO Plugin not yet loaded on demand")
+                if session == "niri":
+                    env = (Path("/proc") / pids[0] / "environ").read_bytes()
+                    check(
+                        "Fcitx local plugin path",
+                        any(
+                            os.fsencode(local_addons)
+                            in item.partition(b"=")[2].split(b":")
+                            for item in env.split(b"\0")
+                            if item.startswith(b"FCITX_ADDON_DIRS=")
+                        ),
+                    )
         for unit in ("minime-engined.service", "minime-appearance.path"):
             check(
                 unit,
@@ -455,7 +622,9 @@ def doctor(kind):
                 == 0,
             )
     else:
-        print("Offline checks only. Run again inside KDE Wayland for live diagnostics.")
+        print(
+            "Offline checks only. Run again inside Plasma Wayland or niri for live diagnostics."
+        )
     return int(bool(failures))
 
 
@@ -470,15 +639,33 @@ def main():
     )
     parser.add_argument("--manifest", type=Path)
     parser.add_argument(
-        "--desktop", action="store_true", help="also configure KDE when staging offline"
+        "--desktop",
+        nargs="?",
+        const="auto",
+        choices=("auto", "kde", "niri"),
+        help="choose the target desktop, including when staging offline",
     )
     args = parser.parse_args()
     kind = platform() if args.platform == "auto" else args.platform
     if args.action == "platform":
         print(kind)
         return 0
+    current = desktop()
+    session = args.desktop if args.desktop in ("niri", "kde") else current
+    if not session:
+        session = (
+            "niri"
+            if not envfile.exists()
+            and (niri_env.is_file() or existing_niri_environment())
+            else "kde"
+        )
+    live = (
+        session in ("kde", "niri")
+        and session == current
+        and os.getenv("XDG_SESSION_TYPE") == "wayland"
+    )
     if args.action == "doctor":
-        return doctor(kind)
+        return doctor(kind, session, live)
     os.umask(0o077)
     state.mkdir(parents=True, exist_ok=True)
     with (state / ".lock").open("a") as lock:
@@ -501,14 +688,14 @@ def main():
                             Path(os.fsdecode(src)).read_bytes(),
                             int(mode, 8),
                         )
-                if args.action == "repair" or desktop() or args.desktop:
-                    integrate(tx, kind)
+                if args.action == "repair" or live or args.desktop:
+                    integrate(tx, kind, session)
             except BaseException:
                 if (tx.path / "files.json").exists():
                     rollback(tx.path)
                 raise
             print(f"{kind}: {len(tx.files)} changed files")
-    if desktop() and shutil.which("systemctl"):
+    if live and shutil.which("systemctl"):
         if (
             args.action in ("rollback", "uninstall")
             and not (units / "minime-appearance.path").exists()

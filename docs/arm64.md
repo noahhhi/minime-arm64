@@ -11,6 +11,14 @@
 - Android 自带长句候选，候选排序可能与 Windows 版不同。这个构建不加载额外的 macOS 整句模型，`MINIME_E2E_THREADS` 对它无效。离线语音由另一项服务提供。
 - 使用 MinIME 自己的 C 服务和 Unix 套接字，未安装第二套输入法插件。感谢 [WeType IME Linux](https://github.com/yu1745/wetype-ime-linux) 和 [VType Linux](https://github.com/zhl-HFUT/vtype-linux) 对 Android 引擎适配的探索。
 
+## Linux 设置窗口
+
+前端安装见[桌面集成](asahi.md#安装-arm64-前端)。设置程序和原生引擎分别构建。要在多台设备复用设置程序，请选用兼容目标机中最旧 glibc 的 ARM64 构建环境，确认 ELF 段对齐和动态库版本，分别在 4 KiB 和 16 KiB 内核上验证。
+
+- 设置页读取当前生效的引擎服务和原生包清单。保留 Windows 联网资源不会改变原生引擎的显示。原生模式下只提供适用的资源下载，补齐联网资源时不重配引擎。
+- 窗口按可用逻辑尺寸计算，初始上限为 960 × 720。桌面负责分数缩放。服务端装饰由合成器接管，客户端装饰按门户提供的顺序显示可用操作。调试客户端标题栏可运行 `MINIME_SETTINGS_CSD=1 minime-settings`。
+- 部分 Mali 驱动无法在 Wayland 上创建可用的 Vulkan 表面。遇到这一错误且系统提供 Mesa Lavapipe 时，只有设置窗口会重试一次，软件绘制限制为两个工作线程。可用 `MINIME_SETTINGS_NO_GPU_RETRY=1` 关闭重试。正常启动和输入法引擎均沿用原设置。
+
 ## 构建一次
 
 在 Linux x86-64 构建机上准备 Android NDK r27c、Python 3.11+、Bash、GNU coreutils、curl 和 e2fsprogs（debugfs）。预留至少 4 GiB 磁盘工作空间，另计 NDK。推荐将临时目录放到磁盘。以下命令在仓库根目录运行，输出目录必须不存在。
@@ -38,7 +46,7 @@ scripts/arm64/build.sh "$HOME/build/minime-arm64" /path/to/WeType.apk /path/to/a
 bundle="$HOME/build/minime-arm64"
 "$bundle/minime-arm64" verify
 scripts/arm64/deploy.py install "$bundle"
-XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=KDE scripts/asahi/minime-desktop doctor
+scripts/asahi/minime-desktop doctor
 systemctl --user show minime-engined.service -p Id -p Description -p MemoryCurrent -p MemorySwapCurrent
 ```
 

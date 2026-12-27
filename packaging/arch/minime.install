@@ -5,7 +5,7 @@ post_install() {
       2. 打开「MinIME 设置」（应用菜单里，或运行 minime-settings），按引导从腾讯官方下载引擎等文件，
          下载完会自动启动引擎服务、把 MinIME 加进 fcitx5（也可以在终端运行 minime-fetch，效果一样）；
       3. 按 Ctrl+Space 切换到 MinIME。
-    详见 https://github.com/viewv/minime#安装
+    详见 https://github.com/noahhhi/minime-arm64#安装
 MSG
 }
 

@@ -10,6 +10,8 @@ mod conf;
 mod diag;
 mod dicts;
 mod fetch;
+#[cfg(target_os = "linux")]
+mod linux_titlebar;
 mod netd;
 
 use std::borrow::Cow;
@@ -34,7 +36,8 @@ use appearance::Palette;
 /// 度量——测出来比实际字形窄，短标签就被折成一字一行（`输入` → 竖排）。
 /// 所以按常见发行版的字体名依次尝试，都没有才退回 sans-serif。
 fn pick_ui_font(cx: &App) -> SharedString {
-    const CANDS: [&str; 9] = [
+    const CANDS: [&str; 10] = [
+        "Microsoft YaHei UI",
         "Noto Sans CJK SC",
         "Noto Sans SC",
         "Source Han Sans SC",
@@ -202,6 +205,8 @@ struct Settings {
     svc_op_rx: Option<mpsc::Receiver<(String, bool)>>,
     conf_mtime: Option<std::time::SystemTime>,
     hot_seq: u64,
+    /// 部署工具管理的原生引擎。不要在每帧渲染时查询 systemd。
+    native: Option<fetch::NativeEngine>,
     /// 第一次运行的引导页（整窗显示，盖住侧栏和设置页）
     welcome: bool,
     /// 官方文件下载（minime-fetch --json）
@@ -273,8 +278,11 @@ impl Settings {
         // 从托盘/命令行直接进入匹配码页面，不让首次下载引导盖住匹配码。
         let enter = std::env::args().any(|a| a == "--enter-code");
         let show = !enter && std::env::args().any(|a| a == "--show-code");
-        let welcome = std::env::args().any(|a| a == "--welcome")
-            || (!enter && !show && !fetch::installed("engine") && !engine_running());
+        let native = fetch::native_engine();
+        let welcome_requested = std::env::args().any(|a| a == "--welcome");
+        let welcome = native.is_none() && !enter && !show
+            && (welcome_requested || (!fetch::installed("engine") && !engine_running()));
+        let page = if welcome_requested && native.is_some() { Page::Models } else { page };
         if enter {
             otp.update(cx, |s, cx| s.focus(window, cx));
         }
@@ -329,6 +337,7 @@ impl Settings {
             migrate: Migrate::Idle,
             migrate_rx: None,
             migrate_cancel: None,
+            native,
             welcome,
             fetch_job: fetch::Job::default(),
             fetch_rx: None,
@@ -765,20 +774,21 @@ impl Settings {
             .child(div().flex_shrink_0().child(right))
     }
 
-    fn nav_item(&self, id: &'static str, page: Page, ico: &'static str, label: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
+    fn nav_item(&self, compact: bool, id: &'static str, page: Page, ico: &'static str, label: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
         let ui = &self.ui;
         let selected = self.page == page;
         div()
             .id(id)
-            .h(px(44.))
+            .h(px(if compact { 52. } else { 44. }))
             .flex_shrink_0()
-            .px(px(14.))
+            .px(px(if compact { 4. } else { 12. }))
             .rounded(ui.radius)
             .flex()
             .items_center()
-            .gap(px(12.))
+            .gap(px(if compact { 3. } else { 10. }))
+            .when(compact, |d| d.flex_col().justify_center())
             .cursor_pointer()
-            .text_size(px(15.))
+            .text_size(px(if compact { 12. } else { 15. }))
             .when(selected, |d| d.bg(ui.raised).text_color(ui.primary).font_weight(FontWeight::MEDIUM))
             .when(!selected, |d| d.text_color(ui.text).hover(|s| s.bg(ui.hover)).active(|s| s.bg(ui.tint)))
             .child(icon(ico).size(px(18.)).text_color(if selected { ui.primary } else { ui.text }))
@@ -796,6 +806,7 @@ impl Settings {
 
     fn sidebar(&self, width: Pixels, bottom_left: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
         let ui = &self.ui;
+        let compact = width < px(120.);
         div()
             .id("sidebar")
             .w(width)
@@ -805,11 +816,11 @@ impl Settings {
             .flex()
             .flex_col()
             .gap(px(6.))
-            .px(px(12.))
-            .pt(px(22.))
+            .px(px(if compact { 6. } else { 10. }))
+            .pt(px(if compact { 8. } else { 18. }))
             .rounded_bl(bottom_left)
             .bg(ui.sidebar)
-            .child(
+            .when(!compact, |sidebar| sidebar.child(
                 div()
                     .flex()
                     .items_center()
@@ -834,13 +845,13 @@ impl Settings {
                             .child(div().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).text_color(ui.text).child("MinIME"))
                             .child(div().text_size(px(11.)).text_color(ui.subtle).child("Linux 设置")),
                     ),
-            )
-            .child(self.nav_item("nav-input", Page::Input, "icons/keyboard.svg", "输入", cx))
-            .child(self.nav_item("nav-phr", Page::Phrases, "icons/box.svg", "常用语", cx))
-            .child(self.nav_item("nav-dict", Page::Dicts, "icons/book-open.svg", "词库", cx))
-            .child(self.nav_item("nav-model", Page::Models, "icons/cpu.svg", "模型", cx))
-            .child(self.nav_item("nav-dev", Page::Devices, "icons/monitor-smartphone.svg", "跨设备", cx))
-            .child(self.nav_item("nav-about", Page::About, "icons/info.svg", "关于", cx))
+            ))
+            .child(self.nav_item(compact, "nav-input", Page::Input, "icons/keyboard.svg", "输入", cx))
+            .child(self.nav_item(compact, "nav-phr", Page::Phrases, "icons/box.svg", "常用语", cx))
+            .child(self.nav_item(compact, "nav-dict", Page::Dicts, "icons/book-open.svg", "词库", cx))
+            .child(self.nav_item(compact, "nav-model", Page::Models, "icons/cpu.svg", "模型", cx))
+            .child(self.nav_item(compact, "nav-dev", Page::Devices, "icons/monitor-smartphone.svg", "跨设备", cx))
+            .child(self.nav_item(compact, "nav-about", Page::About, "icons/info.svg", "关于", cx))
     }
 
     fn switch_row(
@@ -954,6 +965,8 @@ impl Settings {
         ];
         let scheme = self.ini.get("", "InputScheme").unwrap_or_else(|| "Quanpin".into());
         let desc = match scheme.as_str() {
+            "Quanpin" if self.native.is_some() => "原生 ARM64 引擎提供候选，全拼支持云输入",
+            _ if self.native.is_some() => "原生 ARM64 引擎提供候选，云输入仅用于全拼",
             "Shuangpin" => "双拼下不出整句模型候选，也不走云输入（这两项只认全拼）",
             "Wubi" => "五笔下不出整句模型候选，也不走云输入",
             _ => "全拼支持整句模型候选和云输入",
@@ -1114,7 +1127,9 @@ impl Settings {
             .child(self.scheme_card(cx))
             .child(
                 self.card()
-                    .child(self.switch_row("sw-e2e", "", "WholeSentence", true, "整句候选", Some("用整句模型给出整句候选，长句输入更准"), false, cx))
+                    .when(self.native.is_none(), |d| d.child(self.switch_row(
+                        "sw-e2e", "", "WholeSentence", true, "整句候选", Some("用整句模型给出整句候选，长句输入更准"), false, cx,
+                    )))
                     .child(self.switch_row("sw-trad", "", "Traditional", false, "繁体输出", Some("候选和上屏的文字使用繁体"), false, cx))
                     .child(self.row("每页候选数", None, stepper, self.candidate_font.is_none()))
                     .when_some(self.candidate_font, |d, size| d.child(self.candidate_font_row(size, cx))),
@@ -1574,14 +1589,12 @@ impl Settings {
                         .disabled(busy || label == "没有安装")
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.restart_service(unit, name, cx))),
                 );
-            // 引擎没在运行、也没有用 minime-fetch 下载过官方文件：提示先下载
-            let desc: SharedString = if unit == "minime-engined.service"
-                && state != "active"
-                && !official_engine_present()
-            {
-                "还没有下载官方引擎：到「模型」页下载".into()
-            } else {
-                SharedString::from(*desc)
+            let desc: SharedString = match (unit, &self.native) {
+                ("minime-engined.service", Some(engine)) if !engine.complete =>
+                    "原生 ARM64 文件不完整，请重新部署原生包".into(),
+                ("minime-engined.service", None) if state != "active" && !fetch::ready("engine").0 =>
+                    "还没有下载官方引擎：到「模型」页下载".into(),
+                _ => SharedString::from(*desc),
             };
             c = c.child(self.row(name, Some(desc), right, i + 1 == SERVICES.len()));
         }
@@ -1592,7 +1605,7 @@ impl Settings {
     fn copy_diagnostics(&mut self, cx: &mut Context<Self>) {
         let st = service_states();
         let services: Vec<(&str, String)> = SERVICES.iter().zip(st.iter()).map(|((_, name, _), s)| (*name, s.clone())).collect();
-        let text = diag::collect(&services);
+        let text = diag::collect(&services, self.native.as_ref());
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.toast = Some(("诊断信息已复制，可以粘贴到 GitHub Issue 里".into(), true, Instant::now()));
         cx.notify();
@@ -1618,6 +1631,7 @@ impl Settings {
             .child(
                 self.card()
                     .child(item("设置程序", format!("minime-settings {}", env!("CARGO_PKG_VERSION")), false))
+                    .when_some(self.native.as_ref(), |d, engine| d.child(item("输入法引擎", engine.label.into(), false)))
                     .child(item("配置文件", conf::path().display().to_string(), false))
                     .child(item("网络服务", netd::socket_path().display().to_string(), true)),
             )
@@ -1639,11 +1653,6 @@ fn official_dir() -> std::path::PathBuf {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/share"));
     data.join("minime/official")
-}
-
-/// minime-fetch 下载的官方引擎在不在（开发环境用仓库里的 vendor/，不算）
-fn official_engine_present() -> bool {
-    official_dir().join("win/3.0.1.35/libwxhld.dll").exists()
 }
 
 /// 引擎服务在不在跑
@@ -1881,6 +1890,11 @@ impl Settings {
 
 impl Settings {
     fn reload_dicts(&mut self) {
+        self.native = fetch::native_engine();
+        if self.native.is_some() && self.welcome {
+            self.welcome = false;
+            self.page = Page::Models;
+        }
         self.cells = dicts::load_cells();
         self.core_state = dicts::load_core_state();
         self.core_conf = dicts::load_core_conf();
@@ -1957,18 +1971,22 @@ impl Settings {
     }
 
     fn start_fetch(&mut self, cx: &mut Context<Self>) {
-        if self.fetch_job.running {
-            return;
-        }
         let todo: Vec<&str> = fetch::ITEMS
             .iter()
             .enumerate()
             .filter(|(i, (id, ..))| !fetch::ready(id).0 && (*i == 0 || self.fetch_pick[*i]))
             .map(|(_, (id, ..))| *id)
             .collect();
+        self.download(&todo, cx);
+    }
+
+    fn download(&mut self, todo: &[&str], cx: &mut Context<Self>) {
+        if self.fetch_job.running {
+            return;
+        }
         let (tx, rx) = mpsc::channel();
         self.fetch_job = fetch::Job { running: true, ..Default::default() };
-        match fetch::spawn(&todo, tx) {
+        match fetch::spawn(todo, self.native.is_some(), tx) {
             Ok(child) => {
                 self.fetch_child = Some(child);
                 self.fetch_rx = Some(rx);
@@ -2007,8 +2025,43 @@ impl Settings {
         cx.notify();
     }
 
+    fn native_files(&self, engine: &fetch::NativeEngine, cx: &mut Context<Self>) -> Div {
+        let ui = &self.ui;
+        let (status, color) = if engine.complete { ("已部署", ui.success) } else { ("文件不完整，请重新部署", ui.error) };
+        let mut card = self.card().child(self.row(
+            engine.label, Some(engine.root.display().to_string().into()),
+            div().text_size(px(13.)).text_color(color).child(status), false,
+        ));
+        for (id, name, desc, size) in [
+            ("network", "联网资源", "云输入与跨设备同步使用 Windows 包内的联网文件。下载完整包不会切换引擎。", "218 MB"),
+            ("voice", "离线语音模型", "可选。语音识别在本机完成。", "103 MB"),
+        ] {
+            let right: AnyElement = if fetch::installed(id) {
+                div().text_size(px(13.)).text_color(ui.success).child("已就绪").into_any_element()
+            } else {
+                Button::new(id).label(format!("下载 · {size}")).small().outline().disabled(self.fetch_job.running)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.download(&[id], cx)))
+                    .into_any_element()
+            };
+            card = card.child(self.row(name, Some(desc.into()), right, id == "voice" && !self.fetch_job.running));
+        }
+        if self.fetch_job.running {
+            let progress = self.fetch_job.items.iter().find(|it| it.stage == "download" && it.total > 0)
+                .map(|it| format!("正在下载 {}%", it.done * 100 / it.total)).unwrap_or_else(|| "正在准备文件…".into());
+            card = card.child(self.row(progress, None,
+                Button::new("native-cancel").label("取消").small().outline()
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_fetch(cx))), true));
+        } else if let Some(err) = &self.fetch_job.error {
+            card = card.child(div().pb(px(12.)).text_size(px(13.)).text_color(ui.error).child(err.clone()));
+        }
+        card
+    }
+
     /// 「模型」页顶上的「官方文件」卡片：三项的状态，缺了就给下载入口（打开引导页）
     fn official_card(&self, cx: &mut Context<Self>) -> Div {
+        if let Some(engine) = &self.native {
+            return self.native_files(engine, cx);
+        }
         let ui = &self.ui;
         let mut c = self.card();
         let n = fetch::ITEMS.len();
@@ -2340,7 +2393,8 @@ impl Settings {
             if t.is_empty() { short.to_string() } else { format!("{t}（{short}）") }
         };
         // 整句模型：库房里的 e2e 包
-        let mut e2e: Vec<&dicts::Pack> = self.catalog.iter().filter(|p| dicts::is_e2e(&p.name)).collect();
+        let native = self.native.is_some();
+        let mut e2e: Vec<&dicts::Pack> = self.catalog.iter().filter(|p| !native && dicts::is_e2e(&p.name)).collect();
         e2e.sort_by_key(|p| (p.name.starts_with("e2enr"), p.name.clone()));
         let on = self.ini.get_bool("", "WholeSentence", true);
         let n = e2e.len();
@@ -2359,7 +2413,7 @@ impl Settings {
             };
             e2e_card = e2e_card.child(self.dict_row("icons/cpu.svg", model_title(&p.name), meta, Some(status), div(), i + 1 < n));
         }
-        if n == 0 {
+        if !native && n == 0 {
             // 库房里没有（普通用户都是这样）：显示正在使用的整句模型目录（e2e_dir_in_use → 默认下载目录）
             let dir = fetch::e2e_dir_in_use().unwrap_or_else(|| official_dir().join("mac/imeData"));
             let files: Vec<(&str, u64)> = ["decgnr.bin", "mpd_e2e.bin"]
@@ -2430,16 +2484,18 @@ impl Settings {
                 .px(px(4.))
                 .text_size(px(13.))
                 .text_color(ui.subtle)
-                .child("模型负责给候选打分和排序。整句模型由「输入」页的整句候选开关控制。"),
+                .child(if native {
+                    "原生 ARM64 引擎使用内置模型生成候选，无需额外下载 macOS 整句模型。"
+                } else {
+                    "模型负责给候选打分和排序。整句模型由「输入」页的整句候选开关控制。"
+                }),
         );
         page.child(self.section_title("官方文件"))
             .child(self.official_card(cx))
-            .child(self.section_title("整句模型"))
-            .child(e2e_card)
+            .when(!native, |d| d.child(self.section_title("整句模型")).child(e2e_card))
             .child(self.section_title("引擎内置模型"))
             .child(core)
-            .child(self.section_title("其他平台的模型（桌面引擎每类只用一个，这些暂时只是展示）"))
-            .child(other_card)
+            .when(on_n > 0, |d| d.child(self.section_title("其他平台的模型（仅展示）")).child(other_card))
     }
 
     fn page_dicts(&self, cx: &mut Context<Self>) -> Div {
@@ -2703,7 +2759,7 @@ impl Settings {
             .child(cells);
         // 引擎还没运行过（刚下载完、或者还没下载）：核心词库的加载情况是引擎启动时写的，这时没有
         if self.core_state.is_empty() {
-            let (msg, show_btn) = if fetch::installed("engine") || engine_running() {
+            let (msg, show_btn) = if self.native.is_some() || fetch::installed("engine") || engine_running() {
                 ("引擎启动后，这里会列出它加载的核心词库（输入方案、扩展词库等）。", false)
             } else {
                 ("还没有下载官方引擎。下载并启动引擎后，这里会列出它加载的核心词库。", true)
@@ -2828,14 +2884,12 @@ impl Settings {
 impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ui = &self.ui;
-        // GNOME 等不替程序画标题栏的桌面（客户端装饰）：自己画标题栏（关闭、最小化、最大化、拖动）
-        // 和窗口边框（阴影、拖边改大小）。KDE 由 KWin 画（服务端装饰），这里什么都不加。
+        // 以合成器实际协商的装饰模式为准。KWin 等提供原生窗口边框时不重复画标题栏。
         let csd = matches!(window.window_decorations(), Decorations::Client { .. });
         let radii = gpui_kit::component::window_corner_radii(window, cx);
         let insets = gpui_kit::component::window_paddings(window);
         let width = window.viewport_size().width - insets.left - insets.right;
-        let sidebar_width = (width - px(640.)).clamp(px(156.), px(232.));
-        let gutter = if width < px(800.) { px(12.) } else { px(28.) };
+        let (sidebar_width, gutter) = layout_widths(width);
         let (title, content) = match self.page {
             Page::Input => ("输入", self.page_input(cx)),
             Page::Devices => ("跨设备", self.page_devices(cx)),
@@ -2919,7 +2973,7 @@ impl Render for Settings {
                     .pb(px(if pill.is_some() { 96. } else { 28. }))
                     .child(div().pb(px(14.)).text_size(px(20.)).font_weight(FontWeight::MEDIUM).text_color(ui.text).child(title))
                     .when_some(save_error, |d, e| d.child(div().pb(px(10.)).text_size(px(13.)).text_color(ui.error).child(e)))
-                    .child(content.w_full().min_w(px(430.))),
+                    .child(content.w_full().min_w(px(420.)).max_w(px(960.))),
             )
             .when_some(pill, |d, p| d.child(p))
             .when_some(toast, |d, (msg, ok, _)| {
@@ -2952,26 +3006,63 @@ impl Render for Settings {
                 .flex()
                 .flex_col()
                 .when(csd, |d| {
-                    d.child(
-                        TitleBar::new().child(
-                            div().text_size(px(13.)).text_color(ui.text).font_family(self.ui_font.clone()).child("MinIME 设置"),
-                        ),
-                    )
+                    #[cfg(target_os = "linux")]
+                    let bar = linux_titlebar::titlebar(ui, self.ui_font.clone(), window, cx);
+                    #[cfg(not(target_os = "linux"))]
+                    let bar = TitleBar::new().child(
+                        div().text_size(px(13.)).text_color(ui.text).font_family(self.ui_font.clone()).child("MinIME 设置"),
+                    );
+                    d.child(bar)
                 })
                 .child(body),
         )
     }
 }
 
-/// GPUI 已经处理缓冲区的缩放。这里用逻辑像素，给桌面面板和窗口装饰留出空间。
+/// 按内侧可用宽度决定侧栏，窄窗口将图标和文字上下排列。
+fn layout_widths(width: Pixels) -> (Pixels, Pixels) {
+    if width < px(740.) {
+        (px(78.), px(10.))
+    } else {
+        ((width * 0.21).clamp(px(156.), px(208.)), (width * 0.024).clamp(px(14.), px(24.)))
+    }
+}
+
+/// GPUI 的 visible_bounds 使用逻辑像素。给合成器面板、标题栏和阴影留出余量。
 fn settings_bounds(area: Option<Bounds<Pixels>>) -> Bounds<Pixels> {
-    let default_size = size(px(900.), px(660.));
-    let Some(area) = area else {
-        return Bounds::new(Default::default(), default_size);
+    let standard = size(px(880.), px(640.));
+    let Some(area) = area.filter(|a| a.size.width > px(0.) && a.size.height > px(0.)) else {
+        return Bounds::new(Default::default(), standard);
     };
-    let width = (area.size.width * 0.56).clamp(default_size.width, px(1080.)).min(area.size.width * 0.94);
-    let height = (area.size.height * 0.75).clamp(default_size.height, px(840.)).min(area.size.height * 0.86);
+    let available = area.size;
+    let width = (available.width * 0.5).clamp(standard.width, px(960.)).min(available.width * 0.92);
+    let height = (available.height * 0.74).clamp(standard.height, px(720.)).min(available.height * 0.86);
     Bounds::centered_at(area.center(), size(width.floor(), height.floor()))
+}
+
+// 部分 Mali 驱动能被 Vulkan 枚举，但不能向 Wayland 窗口提交帧。
+// wgpu 已初始化时不能再切换 ICD。只重新执行本程序一次，保留 --show-code 等参数。
+fn retry_software_renderer(message: &str) {
+    use std::os::unix::process::CommandExt;
+    if !message.contains("No GPU adapter found that can configure the display surface")
+        || std::env::var_os("MINIME_SETTINGS_NO_GPU_RETRY").is_some()
+    {
+        return;
+    }
+    let dir = std::path::Path::new("/usr/share/vulkan/icd.d");
+    let Some(driver) = [format!("lvp_icd.{}.json", std::env::consts::ARCH), "lvp_icd.json".to_string()]
+        .into_iter().map(|name| dir.join(name)).find(|path| path.is_file())
+    else { return };
+    let Ok(exe) = std::env::current_exe() else { return };
+    eprintln!("GPU 无法创建 Wayland 窗口，MinIME 设置将使用 Mesa Lavapipe 重试。");
+    let error = std::process::Command::new(exe)
+        .args(std::env::args_os().skip(1))
+        .env("MINIME_SETTINGS_NO_GPU_RETRY", "1")
+        .env("VK_DRIVER_FILES", &driver)
+        .env("VK_ICD_FILENAMES", &driver)
+        .env("LP_NUM_THREADS", "2")
+        .exec();
+    eprintln!("无法重新启动设置程序：{error}");
 }
 
 fn main() {
@@ -2991,27 +3082,32 @@ fn main() {
             })
         });
         let bounds = settings_bounds(area);
-        gpui_kit::open_window(
+        let opened = gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions { title: Some("MinIME 设置".into()), ..Default::default() }),
                 app_id: Some("minime-settings".into()),
                 // 调试：MINIME_SETTINGS_CSD=1 要求客户端装饰（在 KDE 上也能看到 GNOME 下的标题栏）
-                window_decorations: std::env::var_os("MINIME_SETTINGS_CSD").map(|_| WindowDecorations::Client),
-                window_min_size: Some(size(px(640.), px(400.)).min(&bounds.size)),
+                window_decorations: (std::env::var("MINIME_SETTINGS_CSD").as_deref() == Ok("1")).then_some(WindowDecorations::Client),
+                window_min_size: Some(size(px(560.), px(380.)).min(&bounds.size)),
                 ..Default::default()
             },
             cx,
             |window, cx| cx.new(|cx| Settings::new(window, cx)),
-        )
-        .expect("open window");
+        );
+        if let Err(error) = opened {
+            let message = format!("{error:#}");
+            retry_software_renderer(&message);
+            eprintln!("无法打开 MinIME 设置窗口：{message}");
+            std::process::exit(1);
+        }
         cx.activate(true);
     });
 }
 
 #[cfg(test)]
 mod window_tests {
-    use super::{point, px, settings_bounds, size, Bounds};
+    use super::{layout_widths, point, px, settings_bounds, size, Bounds};
 
     #[test]
     fn bounds_fit_the_logical_display() {
@@ -3021,8 +3117,24 @@ mod window_tests {
             assert!(b.origin.x >= area.origin.x && b.origin.y >= area.origin.y);
             assert!(b.origin.x + b.size.width <= area.origin.x + area.size.width);
             assert!(b.origin.y + b.size.height <= area.origin.y + area.size.height);
-            assert!(b.size.width <= px(1080.) && b.size.height <= px(840.));
+            assert!(b.size.width <= px(960.) && b.size.height <= px(720.));
         }
-        assert_eq!(settings_bounds(None).size, size(px(900.), px(660.)));
+        assert_eq!(settings_bounds(None).size, size(px(880.), px(640.)));
+    }
+
+    #[test]
+    fn fractional_desktops_use_logical_coordinates_once() {
+        for (width, height, expected) in [
+            (2194., 1234., (960., 720.)), // M1，4K 175%
+            (1440., 960., (880., 710.)),  // 麒麟，150%
+            (800., 600., (736., 516.)),
+        ] {
+            let b = settings_bounds(Some(Bounds::new(Default::default(), size(px(width), px(height)))));
+            assert_eq!(b.size, size(px(expected.0), px(expected.1)));
+        }
+        for w in [520., 560., 640., 736., 740., 880., 960.] {
+            let (side, pad) = layout_widths(px(w));
+            assert!(px(w) - side - pad - pad >= px(420.));
+        }
     }
 }

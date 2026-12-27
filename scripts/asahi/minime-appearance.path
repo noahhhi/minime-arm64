@@ -1,8 +1,10 @@
 [Unit]
-Description=Watch KDE style and Breeze corner settings for MinIME
+Description=Watch Niri and KDE corner settings for MinIME
 PartOf=graphical-session.target
 
 [Path]
+PathChanged=%E/niri/config.kdl
+PathChanged=/etc/niri/config.kdl
 PathChanged=%E/kdeglobals
 PathChanged=%E/breezerc
 PathChanged=%E/plasmarc

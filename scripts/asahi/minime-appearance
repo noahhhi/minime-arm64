@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""Generate Fcitx 5 panels in logical pixels using the current KDE corner radius."""
+"""Generate Fcitx 5 panels in logical pixels using the desktop's corner radius."""
 import argparse
 import configparser
 import fcntl
@@ -7,11 +7,11 @@ import io
 import json
 import math
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
 import tempfile
+from pathlib import Path
 from typing import NamedTuple
 
 CONFIG = Path(os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config")
@@ -44,7 +44,7 @@ class Corners(NamedTuple):
 def concentric(small, large=None, spacing=FALLBACK_INSET):
     """Fcitx margins are integral. Keep both arc centres at the same point."""
     if not math.isfinite(small) or not 0 <= small <= 32:
-        raise ValueError("Invalid Kirigami corner radius")
+        raise ValueError("Invalid desktop corner radius")
     if not small:
         return Corners(0, 0, FALLBACK_INSET)
     gap = large - small if large is not None else 0
@@ -84,14 +84,49 @@ def command_corners():
         for binding in METRICS:
             source.write_text(metrics_qml(*binding, on_ready=report))
             result = subprocess.run([runner, "-a", "widget", str(source)], env=env,
-                                    timeout=5, capture_output=True, text=True)
-            match = re.search(r"^MINIME_METRICS ([0-9.]+) ([0-9.]+)$", result.stderr, re.M)
+                                    timeout=5, capture_output=True, text=True, check=False)
+            match = re.search(r"^MINIME_METRICS ([0-9.]+) ([0-9.]+)$", result.stderr, re.MULTILINE)
             if result.returncode == 0 and match:
                 return concentric(float(match[1]), float(match[2]))
     raise RuntimeError("Cannot read Breeze or Kirigami units through Qt 6")
 
 
+def is_niri():
+    return any("niri" in os.environ.get(key, "").lower().split(":")
+               for key in ("XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP"))
+
+
+def niri_corners(text):
+    """Read simple unconditional window rules. Leave app overrides to Niri."""
+    # Restrict parsing to scalar radii in flat rules. Don't interpret quoted
+    # strings (including shell commands), commented rules or per-app matches.
+    text = re.sub(r'r?#+".*?"#+|"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/',
+                  " ", text, flags=re.DOTALL)
+    panel = 10.0
+    for body in re.findall(r"(?m)^[ \t]*window-rule\s*\{([^{}]*)\}", text):
+        if re.search(r"(?:^|[;\n])\s*(?:match|exclude)\b", body):
+            continue
+        for line in re.split(r"[\n;]", body):
+            rule = re.fullmatch(r"\s*geometry-corner-radius\s+(\d+(?:\.\d+)?)\s*", line)
+            if rule and 0 <= float(rule[1]) <= 32:
+                panel = float(rule[1])
+    if not panel:
+        return concentric(0)
+    inset = min(8, max(2, round(panel / 2)))
+    return Corners(panel, max(0, panel - inset), inset)
+
+
 def system_corners():
+    if is_niri():
+        paths = [CONFIG / "niri/config.kdl", Path("/etc/niri/config.kdl")]
+        if os.getenv("NIRI_CONFIG"):
+            paths.insert(0, Path(os.environ["NIRI_CONFIG"]))
+        for path in paths:
+            try:
+                return niri_corners(path.read_text())
+            except (OSError, UnicodeError):
+                continue
+        return niri_corners("")
     cfg = configparser.ConfigParser(interpolation=None, strict=False)
     cfg.read(CONFIG / "breezerc")
     if not cfg.getboolean("Common", "RoundedCorners", fallback=True):
@@ -104,7 +139,7 @@ def system_corners():
         return command_corners()
 
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    app = QApplication.instance() or QApplication([])
+    _app = QApplication.instance() or QApplication([])
     engine = QQmlEngine()
     component = QQmlComponent(engine)
     for binding in METRICS:
@@ -136,7 +171,7 @@ def font_height(text, key="Font"):
     gi.require_version("PangoCairo", "1.0")
     from gi.repository import Pango, PangoCairo
     font = f"Noto Sans CJK SC {DEFAULT_FONT}"
-    match = re.search(rf"^{key}[ \t]*=[ \t]*(.+)$", text, re.M)
+    match = re.search(rf"^{key}[ \t]*=[ \t]*(.+)$", text, re.MULTILINE)
     if match:
         font = match[1].strip().strip('"')
     context = PangoCairo.FontMap.new().create_context()
@@ -332,10 +367,10 @@ def configure(text, install, points):
     if install:
         opts.update(Theme=PREFIX+"dawn", DarkTheme=PREFIX+"moon", UseDarkTheme="True",
                     UseAccentColor="False", EnableFractionalScale="True", ForceWaylandDPI="0")
-    if points is not None or (install and not re.search(r"^Font\s*=", text, re.M)):
+    if points is not None or (install and not re.search(r"^Font\s*=", text, re.MULTILINE)):
         # Use a single point size for the candidate list, IM switch popup and menu.
         for key in ("Font", "MenuFont"):
-            match = re.search(rf'^{key}[ \t]*=[ \t]*"?(.+?)[ \t]+[0-9.]+"?[ \t]*$', text, re.M)
+            match = re.search(rf'^{key}[ \t]*=[ \t]*"?(.+?)[ \t]+[0-9.]+"?[ \t]*$', text, re.MULTILINE)
             family = match[1] if match else "Noto Sans CJK SC"
             opts[key] = f"{family} {points or DEFAULT_FONT}"
     return update_config(text, opts) if opts else text
@@ -384,8 +419,10 @@ def status():
             for k in edges}
     current = system_corners()
     print(json.dumps({
-        "kdeRadius": current.selection,
-        "kdePanelRadius": current.panel,
+        "desktop": "niri" if is_niri() else "KDE",
+        "desktopRadius": current.selection,
+        "desktopPanelRadius": current.panel,
+        **({} if is_niri() else {"kdeRadius": current.selection, "kdePanelRadius": current.panel}),
         "popupRadius": cached_radius("panel-radius"),
         "selectionRadius": cached_radius(),
         "font": values.get("Font"),
@@ -415,7 +452,7 @@ def main():
         changed = refresh(system_corners(), text)
         if text != original:
             changed |= write(CLASSIC, text)
-        elif changed and re.search(r'^Theme\s*=\s*"?minime-rose-pine-', text, re.M):
+        elif changed and re.search(r'^Theme\s*=\s*"?minime-rose-pine-', text, re.MULTILINE):
             # GTK clients that fell back to the default theme only monitor
             # classicui.conf. Signal a content change without rewriting it.
             # A second pass by the path unit sees no changed assets.

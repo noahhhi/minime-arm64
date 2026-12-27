@@ -1,6 +1,6 @@
-# MinIME
+# MinIME ARM64
 
-*Yet another Linux port of the WeType engine — now with experimental BSD support!* —— 在 Linux 上原生运行微信输入法引擎的 fcitx5 输入法（[`exp/bsd`](https://github.com/viewv/minime/tree/exp/bsd) 分支现正测试 FreeBSD 支持）。
+[minime-arm64](https://github.com/noahhhi/minime-arm64) 在 [MinIME](https://github.com/viewv/minime) 的基础上适配 Linux ARM64。M1 和麒麟可以共用同一份原生引擎，设置窗口支持 Niri 和 KDE Wayland 的分数缩放。
 
 > [!WARNING]
 > **测试版（0.2.3）**：MinIME 还处在早期测试阶段，可能存在大量问题，包括崩溃、输入异常和配置不兼容，
@@ -61,7 +61,7 @@
   </tr>
 </table>
 
-候选框由 fcitx5 绘制。KDE 用户可以启用[跟随系统的 Rosé Pine 主题](docs/asahi.md#候选窗和菜单)，并在「输入」页调整候选窗字号。
+候选框由 fcitx5 绘制。Niri 和 KDE 用户可以启用[跟随系统的 Rosé Pine 主题](docs/asahi.md#候选窗和菜单)，并在「输入」页调整候选窗字号。
 
 ## 架构
 
@@ -121,7 +121,7 @@ flowchart TB
 
 ## 安装
 
-**Apple Silicon 和麒麟** 请先阅读 [ARM64 原生引擎](docs/arm64.md) 与 [桌面集成](docs/asahi.md#kde-wayland-与麒麟)。设置窗口会按可用逻辑尺寸调整，在 KDE Wayland 下支持分数缩放。需要关联手机时，可在应用菜单选择「微信输入法同步码」，或运行 `minime-settings --show-code`。
+**Apple Silicon 和麒麟** 请先阅读 [ARM64 原生引擎](docs/arm64.md) 与 [桌面集成](docs/asahi.md#niri-和-kde-wayland)。设置窗口按屏幕逻辑尺寸布局，窗口较窄时会收紧侧栏。KWin 提供系统标题栏时直接使用，Niri 等要求应用自绘时按桌面按钮顺序和可用操作显示圆形窗口键。需要关联手机时，可在应用菜单选择「微信输入法同步码」，或运行 `minime-settings --show-code`。
 
 以下步骤适用于 x86-64 Linux、fcitx5 和 systemd。先安装软件包，再设置 fcitx5、下载官方文件并切换输入法。
 
@@ -129,7 +129,7 @@ flowchart TB
 
 ### 1. 安装软件包
 
-从 [Releases](https://github.com/viewv/minime/releases) 下载对应发行版的软件包（软件包只包含 MinIME 自己的程序）：
+从[上游 x86-64 Releases](https://github.com/viewv/minime/releases) 下载对应发行版的软件包（软件包只包含 MinIME 自己的程序）：
 
 | 发行版 | 文件 | 安装 |
 |---|---|---|

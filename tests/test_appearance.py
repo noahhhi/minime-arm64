@@ -3,12 +3,13 @@ import configparser
 import importlib.util
 import io
 import math
+import os
 import runpy
 import subprocess
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 UI = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/asahi/minime-appearance"))
 
@@ -76,6 +77,30 @@ class AppearanceTest(unittest.TestCase):
             self.assertIn(setting, fresh)
         self.assertEqual(UI['configure'](fresh, True, None), fresh)
 
+    def test_niri_corners(self):
+        read = UI['niri_corners']
+        self.assertEqual(read("window-rule { geometry-corner-radius 0; }")[:2], (0, 0))
+        self.assertEqual(read("window-rule { geometry-corner-radius 99; }"), (10, 5, 5))
+        self.assertEqual(read("""
+        window-rule {
+            geometry-corner-radius 12
+        }
+        // window-rule { geometry-corner-radius 4; }
+        /* window-rule { geometry-corner-radius 3; } */
+        window-rule { match app-id=r#"^music$"#; geometry-corner-radius 0; }
+        window-rule { exclude is-floating=true; geometry-corner-radius 2; }
+        """), (12, 6, 6))
+
+    def test_niri_without_kde(self):
+        with TemporaryDirectory() as home:
+            path = Path(home) / "niri/config.kdl"
+            path.parent.mkdir()
+            path.write_text("window-rule { geometry-corner-radius 8; }")
+            with patch.dict(os.environ, XDG_CURRENT_DESKTOP="niri:GNOME", NIRI_CONFIG=""), \
+                    patch.dict(UI["system_corners"].__globals__, CONFIG=Path(home)):
+                self.assertEqual(UI["system_corners"](), (8, 4, 4))
+
+    @patch.dict(os.environ, XDG_CURRENT_DESKTOP="KDE", XDG_SESSION_DESKTOP="KDE")
     def test_breeze_square_corners(self):
         with TemporaryDirectory() as home:
             (Path(home) / "breezerc").write_text("[Common]\nRoundedCorners=false\n")

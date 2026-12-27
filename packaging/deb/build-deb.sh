@@ -41,7 +41,7 @@ Depends: ${SHLIBS:+$SHLIBS, }libvulkan1, libwayland-client0, libfontconfig1, fci
 Recommends: fcitx5-config-qt, fcitx5-frontend-qt6, fcitx5-frontend-gtk3, fcitx5-frontend-gtk4, wl-clipboard, pipewire-bin | pulseaudio-utils, mesa-vulkan-drivers, libopencc1.1 | libopencc1
 Section: utils
 Priority: optional
-Homepage: https://github.com/viewv/minime
+Homepage: https://github.com/noahhhi/minime-arm64
 Description: native Linux fcitx5 input method running the WeType engine
  MinIME loads the official WeType (微信输入法) x86-64 engine natively with its
  own PE loader, without Wine. The package contains only MinIME's own programs;
@@ -61,7 +61,7 @@ MinIME 已安装。接下来以普通用户身份（不要用 sudo）：
   2. 打开「MinIME 设置」（应用菜单里，或运行 minime-settings），按引导从腾讯官方下载引擎等文件，
      下载完会自动启动引擎服务、把 MinIME 加进 fcitx5（也可以在终端运行 minime-fetch，效果一样）；
   3. 按 Ctrl+Space 切换到 MinIME。
-详见 https://github.com/viewv/minime#安装
+详见 https://github.com/noahhhi/minime-arm64#安装
 MSG
   fi
 fi

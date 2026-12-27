@@ -1,5 +1,5 @@
 [Unit]
-Description=Sync MinIME popup corners with KDE
+Description=Sync MinIME popup corners with the desktop
 After=graphical-session-pre.target
 PartOf=graphical-session.target
 

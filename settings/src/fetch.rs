@@ -2,7 +2,7 @@
 //! 官方文件（引擎、整句模型、语音模型）由每个用户从腾讯官方地址下载，MinIME 不分发。
 
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -24,7 +24,72 @@ fn data_home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/share"))
 }
 
-/// 和 minime-fetch 里的判断一致
+/// 原生包由 scripts/arm64/deploy.py 管理。联网服务仍可用 Windows 资源，
+/// 所以不能通过下载目录或机器架构判断当前配置的是哪个引擎。
+pub struct NativeEngine {
+    pub root: PathBuf,
+    pub label: &'static str,
+    pub complete: bool,
+}
+
+fn native_label(manifest: &str) -> &'static str {
+    // 与 scripts/arm64/fetch-android.py 固定的 APK 中的原版库对应。
+    const LIB_354: &str = "1699aed789c16c50d445a81fcf9f0cf4c5a808d73449823244c5a00151833309  ./lib/libwxhld.so";
+    if manifest.lines().any(|l| l == LIB_354) {
+        "原生 ARM64 · Android 3.5.4"
+    } else {
+        "原生 ARM64 · Android"
+    }
+}
+
+fn native_from_command(command: &str) -> Option<PathBuf> {
+    // systemctl show ExecStart 的 path 字段，包含 %h 展开后的绝对路径。
+    let path = command.split_once("path=")?.1.split_once(" ;")?.0;
+    let root = Path::new(path.strip_suffix("/minime-arm64")?);
+    root.is_absolute().then(|| root.to_path_buf())
+}
+
+fn native_from_dropin(home: &Path, text: &str) -> Option<PathBuf> {
+    let version = text.lines().find_map(|l| {
+        l.strip_prefix("ExecStart=%h/.local/libexec/minime-native/")?.strip_suffix("/minime-arm64 run")
+    })?;
+    (version.len() == 20 && version.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| home.join(".local/libexec/minime-native").join(version))
+}
+
+fn native_root() -> Option<PathBuf> {
+    // 使用生效的服务（也会解析麒麟的别名）；回滚后不误认旧 core_state.tsv。
+    if let Ok(out) = Command::new("systemctl")
+        .args(["--user", "show", "minime-engined.service", "-p", "ExecStart", "--value"])
+        .output()
+    {
+        let command = String::from_utf8_lossy(&out.stdout);
+        if out.status.success() && command.contains("path=") {
+            return native_from_command(&command);
+        }
+    }
+    // 无用户总线时仍能识别未启动的部署。
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    let units = std::env::var_os("XDG_CONFIG_HOME").filter(|p| !p.is_empty())
+        .map(PathBuf::from).unwrap_or_else(|| home.join(".config")).join("systemd/user");
+    for unit in ["minime-engined", "minime-kylin"] {
+        let path = units.join(format!("{unit}.service.d/96-minime-arm64.conf"));
+        if let Some(root) = std::fs::read_to_string(path).ok().and_then(|t| native_from_dropin(&home, &t)) {
+            return Some(root);
+        }
+    }
+    engine_dir_in_use().filter(|p| p.join("lib/libwxhld.so").is_file())
+}
+
+pub fn native_engine() -> Option<NativeEngine> {
+    let root = native_root()?;
+    let label = native_label(&std::fs::read_to_string(root.join("SHA256SUMS")).unwrap_or_default());
+    let complete = ["minime-arm64", "minime-engined", "lib/libwxhld.so", "BuildIn/index.json", "system/bin/linker64"]
+        .iter().all(|file| root.join(file).is_file());
+    Some(NativeEngine { root, label, complete })
+}
+
+/// 和 minime-fetch 里的判断一致。engine 仅指下载的 Windows 包。
 pub fn installed(id: &str) -> bool {
     let d = data_home().join("minime");
     match id {
@@ -32,6 +97,7 @@ pub fn installed(id: &str) -> bool {
             let e = d.join("official/win/3.0.1.35");
             e.join("libwxhld.dll").is_file() && e.join("BuildIn/index.json").is_file()
         }
+        "network" => d.join("official/win/3.0.1.35/ime_net.dll").is_file(),
         "e2e" => ["index.json", "mpd_e2e.bin", "decgnr.bin"].iter().all(|f| d.join("official/mac/imeData").join(f).is_file()),
         "voice" => std::fs::read_dir(d.join("asr/model"))
             .map(|r| r.flatten().any(|e| e.file_name().to_string_lossy().ends_with(".xnet")))
@@ -47,7 +113,7 @@ pub fn engine_dir_in_use() -> Option<PathBuf> {
     text.lines().find_map(|l| {
         let p = PathBuf::from(l.split('\t').nth(4)?);
         let dir = p.parent()?.parent()?.to_path_buf();
-        dir.join("libwxhld.dll").is_file().then_some(dir)
+        (dir.join("libwxhld.dll").is_file() || dir.join("lib/libwxhld.so").is_file()).then_some(dir)
     })
 }
 
@@ -123,16 +189,24 @@ pub fn fetch_bin() -> Option<PathBuf> {
     .clone()
 }
 
-/// 开始一次下载（`items` 为空时只做配置：`minime-fetch setup`）。
+/// ARM64 的两个下载按钮各自独立。voice 只会启用语音 socket。
+/// 联网资源来自完整 Windows 包，务必跳过旧引擎的 setup。
+fn download_args<'a>(items: &[&'a str], native: bool) -> Result<Vec<&'a str>, String> {
+    match (native, items) {
+        (true, ["network"]) => Ok(vec!["engine", "--no-setup", "--force"]),
+        (true, ["voice"]) => Ok(vec!["voice"]),
+        (true, _) => Err("原生 ARM64 引擎由 minime-arm64 部署工具管理".into()),
+        (false, []) => Ok(vec!["setup"]),
+        (false, _) => Ok(items.to_vec()),
+    }
+}
+
+/// 开始一次下载（兼容版 `items` 为空时只做配置：`minime-fetch setup`）。
 /// 返回子进程（取消时 kill）；事件从 `tx` 送回，进程结束时补一条 `{"ev":"exit","code":…}`。
-pub fn spawn(items: &[&str], tx: mpsc::Sender<Value>) -> Result<Child, String> {
+pub fn spawn(items: &[&str], native: bool, tx: mpsc::Sender<Value>) -> Result<Child, String> {
     let bin = fetch_bin().ok_or("没有找到 minime-fetch（MinIME 的软件包装好了吗？）")?;
     let mut cmd = Command::new(&bin);
-    if items.is_empty() {
-        cmd.arg("setup");
-    } else {
-        cmd.args(items);
-    }
+    cmd.args(download_args(items, native)?);
     cmd.arg("--json");
     // 调试用：例如 MINIME_FETCH_ARGS=--no-setup
     if let Ok(extra) = std::env::var("MINIME_FETCH_ARGS") {
@@ -261,4 +335,38 @@ impl Job {
 
 pub fn mb(b: u64) -> f64 {
     b as f64 / (1u64 << 20) as f64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_service_and_offline_dropin_agree() {
+        let home = Path::new("/home/test");
+        let root = home.join(".local/libexec/minime-native/1234567890abcdef1234");
+        let cmd = format!("{{ path={}/minime-arm64 ; argv[]=... ; }}", root.display());
+        let conf = "ExecStart=\nExecStart=%h/.local/libexec/minime-native/1234567890abcdef1234/minime-arm64 run\n";
+        assert_eq!(native_from_command(&cmd), Some(root.clone()));
+        assert_eq!(native_from_dropin(home, conf), Some(root));
+        assert_eq!(native_from_command("{ path=/usr/bin/minime-engined ; argv[]=... }"), None);
+        assert_eq!(native_from_dropin(home, &conf.replace("1234567890abcdef1234", "..")), None);
+    }
+
+    #[test]
+    fn unknown_library_does_not_inherit_a_version() {
+        assert_eq!(native_label("other  ./lib/libwxhld.so"), "原生 ARM64 · Android");
+        assert!(native_label("1699aed789c16c50d445a81fcf9f0cf4c5a808d73449823244c5a00151833309  ./lib/libwxhld.so\n").contains("3.5.4"));
+    }
+
+    #[test]
+    fn native_downloads_cannot_run_legacy_setup() {
+        assert_eq!(download_args(&["voice"], true).unwrap(), ["voice"]);
+        assert!(download_args(&["network"], true).unwrap().contains(&"--no-setup"));
+        for items in [&[][..], &["engine"], &["e2e"], &["voice", "engine"]] {
+            assert!(download_args(items, true).is_err());
+        }
+        assert_eq!(download_args(&[], false).unwrap(), ["setup"]);
+        assert_eq!(download_args(&["engine", "e2e"], false).unwrap(), ["engine", "e2e"]);
+    }
 }
