@@ -52,13 +52,26 @@ systemctl --user show minime-engined.service -p Id -p Description -p MemoryCurre
 
 安装器会先用独立的临时配置离线验证“你好”候选和上屏，再通过旧服务的本地接口导出词库并在私有实例中导入。迁移时临时密钥只在内存和本地套接字中传递。原版 `userdata` 保留，新版单独使用 `userdata-android`，已存在时不会覆盖。切换会短暂停止中文输入，建议先结束正在编辑的拼音。若预检失败，旧服务保持运行。切换后若启动失败，安装器恢复此前的服务配置。
 
-引擎使用用户目录 `~/.local/libexec/minime-native/<清单摘要前20位>/`。在原有的 `minime-engined.service` 或其麒麟别名指向的 `minime-kylin.service` 上添加 `96-minime-arm64.conf`，停用原有的转译启动命令。联网服务的同名附加配置负责重建套接字链接。引擎软限制为 256 MiB，硬限制为 384 MiB，交换空间上限为 192 MiB。16 KiB 设备在可用内存偏低或近期内存停顿严重时会暂停安装，可以等压力下降后重试。测试和迁移实例在退出后释放。
+引擎位于 `~/.local/libexec/minime-native/<清单摘要前20位>/`。部署器通过 `96-minime-arm64.conf` 更新原有的 `minime-engined.service` 或其麒麟别名指向的 `minime-kylin.service`，保留其他服务配置。联网服务的同名附加配置负责重建套接字链接。
 
-登录后可用下面的命令检查预编辑和候选。联网已打开时，普通输入可能产生云请求。离线探针使用临时词库，独立执行时也可加内存限制。
+### 内存设置
+
+部署器根据物理内存总量设置上限，不设置 `MemoryHigh`。默认值如下。
+
+| 使用场景 | MemoryLow | MemoryMax | MemorySwapMax |
+| --- | ---: | ---: | ---: |
+| 正常运行 | 0% | 5% | 3% |
+| 离线探针与安装临时组 | 0% | 沿用服务上限 | 2% |
+
+用 `scripts/arm64/deploy.py --help` 查看选项。命令行优先于环境变量。例如，`--service-max-percent` 对应 `MINIME_ARM64_SERVICE_MAX_PERCENT`。临时组单独设置 `--transient-max-percent` 时，探针与安装器都使用该值。
+
+在 16 KiB 内核上，部署器还会检查可用内存占比和最近 10 秒的内存完全停顿率。默认可用内存门槛是临时组内存与交换上限比例之和，默认停顿率上限为 5%。可用 `--min-available-percent` 和 `--max-full-psi` 调整。预检不通过时保留原服务。4 KiB 内核继续使用原有的预检流程。
+
+登录后可用下面的命令检查预编辑和候选。联网已打开时，普通输入可能产生云请求。离线探针使用临时词库，运行 `deploy.py probe` 会按同一套临时组比例策略隔离校验，不会改动正在运行的服务或现有配置。
 
 ```bash
 python3 scripts/engined_test.py 'nihao <WAIT:400>' --unix "$XDG_RUNTIME_DIR/minime/engine.sock"
-systemd-run --user --scope -p MemoryMax=352M -p MemorySwapMax=96M "$bundle/minime-arm64" probe
+scripts/arm64/deploy.py probe "$bundle"
 ```
 
 启动探针可能提示未找到 Android `/linkerconfig/ld.config.txt`。运行库通过私有库路径提供，成功时会看到 `ALooper OK` 和 `Offline candidate selection and commit OK`。服务默认关闭引擎标准输出和错误输出，避免把输入内容写入日志。

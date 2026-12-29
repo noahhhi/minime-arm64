@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from dataclasses import dataclass, fields
 from pathlib import Path
 
 HOME = Path.home()
@@ -21,6 +22,135 @@ DATA = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share") / "minime"
 STORE = HOME / ".local/libexec/minime-native"
 MARK = "# Managed by MinIME ARM64 deployment\n"
 NAME = "96-minime-arm64.conf"
+
+
+def parse_percent(raw, name, *, minimum=0):
+    text = str(raw).strip()
+    if text.endswith("%"):
+        text = text[:-1].strip()
+    if not text or not text.isascii() or not text.isdecimal():
+        raise ValueError(f"{name} must be an integer percentage, got {raw!r}")
+    value = int(text)
+    if not minimum <= value <= 100:
+        raise ValueError(f"{name} must be between {minimum}% and 100%, got {value}%")
+    return value
+
+
+def parse_psi(raw, name="max_full_psi"):
+    text = str(raw).strip()
+    if text.endswith("%"):
+        text = text[:-1].strip()
+    try:
+        value = float(text)
+    except ValueError as exc:
+        raise ValueError(f"Invalid {name}: {raw!r}") from exc
+    if not 0.0 <= value <= 100.0:
+        raise ValueError(f"{name} must be between 0 and 100, got {value}")
+    return value
+
+
+@dataclass(frozen=True)
+class MemoryPolicy:
+    """Unified proportional cgroup and precheck policy (MemoryHigh disabled)."""
+
+    low_percent: int = 0
+    service_max_percent: int = 5
+    service_swap_percent: int = 3
+    transient_max_percent: int | None = None
+    transient_swap_percent: int = 2
+    min_available_percent: int | None = None
+    max_full_psi: float = 5.0
+
+    def __post_init__(self):
+        if self.transient_max_percent is None:
+            object.__setattr__(self, "transient_max_percent", self.service_max_percent)
+        for field_name, val, low in (
+            ("low_percent", self.low_percent, 0),
+            ("service_max_percent", self.service_max_percent, 1),
+            ("service_swap_percent", self.service_swap_percent, 0),
+            ("transient_max_percent", self.transient_max_percent, 1),
+            ("transient_swap_percent", self.transient_swap_percent, 0),
+        ):
+            if (
+                isinstance(val, bool)
+                or not isinstance(val, int)
+                or not low <= val <= 100
+            ):
+                raise ValueError(f"Invalid {field_name}: {val!r}")
+        if (
+            self.low_percent > self.service_max_percent
+            or self.low_percent > self.transient_max_percent
+        ):
+            raise ValueError("MemoryLow percentage cannot exceed MemoryMax percentage")
+        avail = self.effective_min_available_percent
+        if (
+            isinstance(avail, bool)
+            or not isinstance(avail, int)
+            or not 1 <= avail <= 100
+        ):
+            raise ValueError(f"Invalid min_available_percent: {avail!r}")
+        if (
+            isinstance(self.max_full_psi, bool)
+            or not 0.0 <= float(self.max_full_psi) <= 100.0
+        ):
+            raise ValueError(f"Invalid max_full_psi: {self.max_full_psi!r}")
+
+    @property
+    def effective_min_available_percent(self) -> int:
+        if self.min_available_percent is not None:
+            return self.min_available_percent
+        return min(100, self.transient_max_percent + self.transient_swap_percent)
+
+    @classmethod
+    def from_env(cls, environ=None, **overrides) -> "MemoryPolicy":
+        env = os.environ if environ is None else environ
+
+        values = {}
+        for field in fields(cls):
+            key = "MINIME_ARM64_" + field.name.upper()
+            raw = overrides.get(field.name)
+            if raw is None:
+                raw = env.get(key, "").strip()
+                if not raw:
+                    continue  # defaults and inheritance are handled by the dataclass
+            values[field.name] = (
+                parse_psi(raw, key)
+                if field.name == "max_full_psi"
+                else parse_percent(raw, key)
+            )
+        return cls(**values)
+
+    def transient_scope_properties(self) -> list[str]:
+        return [
+            f"MemoryLow={self.low_percent}%",
+            f"MemoryMax={self.transient_max_percent}%",
+            f"MemorySwapMax={self.transient_swap_percent}%",
+        ]
+
+    def transient_scope_cmd(self, *command: str | Path) -> list[str]:
+        cmd = ["systemd-run", "--user", "--scope", "--quiet"]
+        for prop in self.transient_scope_properties():
+            cmd.extend(["-p", prop])
+        cmd.extend(str(part) for part in command)
+        return cmd
+
+    def service_memory_block(self) -> str:
+        return (
+            f"MemoryLow={self.low_percent}%\n"
+            f"MemoryMax={self.service_max_percent}%\n"
+            f"MemorySwapMax={self.service_swap_percent}%"
+        )
+
+    def to_env_assignments(self) -> list[str]:
+        assignments = []
+        for field in fields(self):
+            value = getattr(self, field.name)
+            if value is not None:
+                assignments.append(f"MINIME_ARM64_{field.name.upper()}={value}")
+        return assignments
+
+
+DEFAULT_POLICY = MemoryPolicy()
 
 
 def ctl(*args):
@@ -48,24 +178,70 @@ def read_managed(path):
     return None
 
 
-def pressure_guard():
+def pressure_guard(
+    policy: MemoryPolicy = DEFAULT_POLICY,
+    *,
+    meminfo: Path = Path("/proc/meminfo"),
+    psi: Path = Path("/proc/pressure/memory"),
+):
     if os.sysconf("SC_PAGE_SIZE") != 16384:
         return
-    for line in Path("/proc/meminfo").read_text().splitlines():
-        if line.startswith("MemAvailable:") and int(line.split()[1]) < 550000:
-            raise RuntimeError("Low available memory, keeping the previous engine")
-    psi = Path("/proc/pressure/memory")
+    readings = {}
+    for line in meminfo.read_text().splitlines():
+        key, _, rest = line.partition(":")
+        if key in ("MemTotal", "MemAvailable"):
+            parts = rest.split()
+            if (
+                len(parts) != 2
+                or parts[1] != "kB"
+                or not parts[0].isascii()
+                or not parts[0].isdecimal()
+            ):
+                raise ValueError(f"Invalid {key} in {meminfo}")
+            readings[key] = int(parts[0])
+    total = readings.get("MemTotal", 0)
+    available = readings.get("MemAvailable")
+    if total <= 0 or available is None or available > total:
+        raise ValueError(f"Invalid or missing MemTotal or MemAvailable in {meminfo}")
+    if available * 100 < total * policy.effective_min_available_percent:
+        raise RuntimeError("Low available memory, keeping the previous engine")
     if psi.exists():
         for line in psi.read_text().splitlines():
-            if line.startswith("full ") and float(line.split()[1].split("=")[1]) > 5:
-                raise RuntimeError(
-                    "Memory pressure is high, keeping the previous engine"
+            if line.startswith("full "):
+                avg10 = next(
+                    (
+                        float(token.split("=", 1)[1])
+                        for token in line.split()[1:]
+                        if token.startswith("avg10=")
+                    ),
+                    0.0,
                 )
+                if avg10 > policy.max_full_psi:
+                    raise RuntimeError(
+                        "Memory pressure is high, keeping the previous engine"
+                    )
 
 
-def stage(bundle):
+def probe_bundle(target: Path, policy: MemoryPolicy = DEFAULT_POLICY):
+    pressure_guard(policy)
+    subprocess.run(
+        policy.transient_scope_cmd(target / "minime-arm64", "probe"),
+        check=True,
+        timeout=45,
+    )
+
+
+def run_probe(bundle: Path, policy: MemoryPolicy = DEFAULT_POLICY):
+    """Verify and probe a bundle in a transient proportional scope without altering services."""
+    source = bundle.resolve(strict=True)
+    verifier = runpy.run_path(str(Path(__file__).with_name("minime-arm64")))["verify"]
+    verifier(source)
+    probe_bundle(source, policy)
+
+
+def stage(bundle, policy: MemoryPolicy = DEFAULT_POLICY):
     # Verify the local trusted build before giving it to the service.
-    pressure_guard()
+    pressure_guard(policy)
     source = bundle.resolve(strict=True)
     verifier = runpy.run_path(str(Path(__file__).with_name("minime-arm64")))["verify"]
     verifier(source)
@@ -85,29 +261,11 @@ def stage(bundle):
             version / "SHA256SUMS"
         ).read_bytes():
             raise ValueError("Installed bundle does not match the requested version")
-    pressure_guard()
-    subprocess.run(
-        [
-            "systemd-run",
-            "--user",
-            "--quiet",
-            "--scope",
-            "-p",
-            "MemoryHigh=224M",
-            "-p",
-            "MemoryMax=352M",
-            "-p",
-            "MemorySwapMax=96M",
-            version / "minime-arm64",
-            "probe",
-        ],
-        check=True,
-        timeout=45,
-    )
+    probe_bundle(version, policy)
     return version
 
 
-def config(version):
+def config(version, policy: MemoryPolicy = DEFAULT_POLICY):
     if version is None:
         return (None, None)
     exe = f"%h/.local/libexec/minime-native/{version.name}/minime-arm64"
@@ -122,9 +280,7 @@ ExecStart={exe} run
 ExecStartPost={exe} ready
 UMask=0077
 LimitCORE=0
-MemoryHigh=256M
-MemoryMax=384M
-MemorySwapMax=192M
+{policy.service_memory_block()}
 # Vendor diagnostics may contain typed text.
 StandardOutput=null
 StandardError=null
@@ -149,7 +305,7 @@ def transfer(rt, verb, path, secret):
                 raise RuntimeError(f"MinIME {verb} failed; previous profile unchanged")
 
 
-def seed_dictionary(version):
+def seed_dictionary(version, policy: MemoryPolicy = DEFAULT_POLICY):
     target = DATA / "userdata-android"
     if target.exists() or not (DATA / "userdata").is_dir():
         return
@@ -165,7 +321,7 @@ def seed_dictionary(version):
         transfer(rt, "export", archive, key)
         if not archive.is_file() or not archive.stat().st_size:
             raise RuntimeError("Empty migration archive")
-        pressure_guard()
+        pressure_guard(policy)
         env = dict(
             os.environ,
             XDG_DATA_HOME=temp,
@@ -194,10 +350,10 @@ def seed_dictionary(version):
         print("Migrated dictionary into a separate Android profile")
 
 
-def switch(unit, version):
+def switch(unit, version, policy: MemoryPolicy = DEFAULT_POLICY):
     paths = [UNITS / (u + ".d") / NAME for u in (unit, "minime-netd.service")]
     before = tuple(read_managed(p) for p in paths)
-    target = config(version)
+    target = config(version, policy)
     if before == target:
         if version:
             if ctl("show", unit, "-p", "ActiveState", "--value") != "active":
@@ -206,7 +362,7 @@ def switch(unit, version):
         print(f"{unit}: already configured")
         return
     if version is not None:
-        pressure_guard()
+        pressure_guard(policy)
     if (
         version
         and ctl("show", unit, "-p", "ActiveState", "--value") != "active"
@@ -214,8 +370,8 @@ def switch(unit, version):
     ):
         raise RuntimeError("Start the original service first")
     if version:
-        seed_dictionary(version)
-        pressure_guard()
+        seed_dictionary(version, policy)
+        pressure_guard(policy)
     ctl("stop", unit)
     try:
         for p, content in zip(paths, target, strict=True):
@@ -245,37 +401,77 @@ def switch(unit, version):
     print(f"{unit}: {'native ARM64' if version else 'previous engine'} active")
 
 
-def main():
+def build_parser():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("action", choices=["install", "rollback"])
+    ap.add_argument("action", choices=["install", "probe", "rollback"])
     ap.add_argument("bundle", nargs="?", type=Path)
-    args = ap.parse_args()
-    if bool(args.bundle) != (args.action == "install"):
-        ap.error("usage: deploy.py install BUNDLE | deploy.py rollback")
+    ap.add_argument(
+        "--low-percent",
+        help=f"Proportional MemoryLow percentage (default: {DEFAULT_POLICY.low_percent}%%)",
+    )
+    ap.add_argument(
+        "--service-max-percent",
+        help=f"Service MemoryMax percentage (default: {DEFAULT_POLICY.service_max_percent}%%)",
+    )
+    ap.add_argument(
+        "--service-swap-percent",
+        help=f"Service MemorySwapMax percentage (default: {DEFAULT_POLICY.service_swap_percent}%%)",
+    )
+    ap.add_argument(
+        "--transient-max-percent",
+        help="Probe and installer transient scope MemoryMax percentage (default: service-max-percent)",
+    )
+    ap.add_argument(
+        "--transient-swap-percent",
+        help=f"Probe and installer transient scope MemorySwapMax percentage (default: {DEFAULT_POLICY.transient_swap_percent}%%)",
+    )
+    ap.add_argument(
+        "--min-available-percent",
+        help="16 KiB precheck minimum MemAvailable/MemTotal percentage (default: transient max + swap)",
+    )
+    ap.add_argument(
+        "--max-full-psi",
+        help=f"16 KiB precheck maximum memory full PSI avg10 (default: {DEFAULT_POLICY.max_full_psi})",
+    )
+    return ap
+
+
+def parse_cli(argv=None, environ=None):
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    needs_bundle = args.action in ("install", "probe")
+    if bool(args.bundle) != needs_bundle:
+        ap.error(
+            "usage: deploy.py install BUNDLE | deploy.py probe BUNDLE | deploy.py rollback"
+        )
+    if args.action == "rollback":
+        # A broken install policy must not prevent the user from reverting.
+        return args, DEFAULT_POLICY
+    overrides = {f.name: getattr(args, f.name) for f in fields(MemoryPolicy)}
+    policy = MemoryPolicy.from_env(environ, **overrides)
+    return args, policy
+
+
+def main(argv=None):
+    args, policy = parse_cli(argv)
     os.umask(0o077)
-    # Bound the installer, archive copy and offline migration as well as the probe.
+    if args.action == "probe":
+        run_probe(args.bundle, policy)
+        return
+    # Bound the installer, archive copy and offline migration using the unified transient scope policy.
     if args.bundle and not os.environ.pop("MINIME_ARM64_INSTALL_SCOPE", ""):
         os.execvp(
             "systemd-run",
-            [
-                "systemd-run",
-                "--user",
-                "--scope",
-                "--quiet",
-                "-p",
-                "MemoryHigh=256M",
-                "-p",
-                "MemoryMax=384M",
-                "-p",
-                "MemorySwapMax=96M",
+            policy.transient_scope_cmd(
                 "/usr/bin/env",
                 "MINIME_ARM64_INSTALL_SCOPE=1",
+                *policy.to_env_assignments(),
                 sys.executable,
                 "-I",
                 str(Path(__file__).resolve()),
                 "install",
                 str(args.bundle.resolve(strict=True)),
-            ],
+            ),
         )
     unit = ctl("show", "minime-engined.service", "-p", "Id", "--value")
     if (
@@ -286,7 +482,7 @@ def main():
     STORE.mkdir(parents=True, exist_ok=True)
     with (STORE / ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        switch(unit, stage(args.bundle) if args.bundle else None)
+        switch(unit, stage(args.bundle, policy) if args.bundle else None, policy)
 
 
 if __name__ == "__main__":
